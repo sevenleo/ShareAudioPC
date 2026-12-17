@@ -6,6 +6,10 @@ This document describes the verified Windows build path. The repository presets 
 
 In a shared ShareAudio checkout, open the `ShareAudioPC/` repository root before running these commands. The repository can also be built independently. After relocating an existing checkout, regenerate the CMake build directories because they contain absolute paths. Keep the local Qt/MinGW installation, third-party sources, portable releases, and runtime configuration.
 
+## Final package destination
+
+Set `CUSTOM_RELEASE_FOLDER` in the project-root `.env` to the final package directory, for example `CUSTOM_RELEASE_FOLDER=D:\Releases\Desktop`. Relative paths are resolved from the project root. Empty or missing values use `release` for the release preset and `release-debug` for the debug preset. The file is read on each `cmake --install`, including direct commands. The configured destination takes precedence over `--prefix`; unset it to use an explicit prefix. Intermediate build files remain under `build`.
+
 ## Prerequisites
 
 - CMake `3.24` or newer available on `PATH`.
@@ -13,7 +17,7 @@ In a shared ShareAudio checkout, open the `ShareAudioPC/` repository root before
   - `qt6/Tools/mingw1310_64`;
   - `qt6/6.6.3/mingw_64`.
 - Dependencies already available locally because the presets set `FETCHCONTENT_UPDATES_DISCONNECTED=ON`.
-- No running `release\shareaudio_gui.exe` or `release\shareaudio_cli.exe` when the install step replaces executables.
+- No running GUI or CLI in the destination directory when the install step replaces executables.
 
 ## Recommended One-Command Build
 
@@ -29,9 +33,8 @@ build.bat
 2. Builds all enabled targets.
 3. Creates an isolated test `APPDATA` directory under `build/windows-release/test-appdata`.
 4. Runs CTest with that isolated state so a normal user session does not interfere with single-instance tests.
-5. Installs the portable package into the repository-root `release` directory.
-6. Runs `release\shareaudio_cli.exe help` as a final executable smoke check.
-7. Removes the obsolete `release-test` package so `release` is the only portable release directory.
+5. Installs the portable package into the selected destination.
+6. Runs the installed CLI help as a final executable smoke check.
 
 ## Manual PowerShell
 
@@ -41,8 +44,6 @@ cmake --build --preset windows-release
 cmake -E make_directory build/windows-release/test-appdata
 cmake -E env APPDATA="$((Resolve-Path build/windows-release).Path)\test-appdata" ctest --test-dir build/windows-release --output-on-failure
 cmake --install build/windows-release --config Release
-.\release\shareaudio_cli.exe help
-cmake -E rm -rf release-test
 ```
 
 ## Manual cmd.exe
@@ -53,8 +54,6 @@ cmake --build --preset windows-release
 cmake -E make_directory build\windows-release\test-appdata
 cmake -E env "APPDATA=%CD%\build\windows-release\test-appdata" ctest --test-dir build/windows-release --output-on-failure
 cmake --install build/windows-release --config Release
-release\shareaudio_cli.exe help
-cmake -E rm -rf release-test
 ```
 
 ## Debug Build
@@ -80,9 +79,9 @@ cmake --install build/windows-debug --config Debug
 
 ## Portable `release` Contents
 
-The install step is the authoritative packaging operation. It places `shareaudio_cli.exe`, `shareaudio_gui.exe`, and `shareaudio.cfg.example` in `release`, then runs `windeployqt` for the GUI. The directory also contains the required Qt DLLs, Qt plugins, and MinGW runtime DLLs. Copy the complete directory to another Windows computer; copying only the GUI executable is insufficient.
+The install step is the authoritative packaging operation. It places `shareaudio_cli.exe`, `shareaudio_gui.exe`, and `shareaudio.cfg.example` in the selected destination, then runs `windeployqt` for the GUI. The directory also contains the required Qt DLLs, Qt plugins, and MinGW runtime DLLs. Copy the complete directory to another Windows computer; copying only the GUI executable is insufficient.
 
-The install script excludes libopus development headers/libraries from the portable directory because Opus is linked into the application targets. Runtime configuration belongs in `release\shareaudio.cfg`, copied and edited from the example when needed.
+The install script excludes libopus development headers/libraries from the portable directory because Opus is linked into the application targets. Runtime configuration belongs beside the installed executables as `shareaudio.cfg`, copied and edited from the example when needed.
 
 ## Test Isolation And Single-Instance Failures
 
@@ -90,7 +89,7 @@ The Windows single-instance implementation stores PID/control state under the ap
 
 ## Installation Failure Because The GUI Is Open
 
-If CMake reports that `release\shareaudio_gui.exe` cannot be replaced, close ShareAudioPC normally, including any tray instance, and rerun only:
+If CMake reports that the installed `shareaudio_gui.exe` cannot be replaced, close ShareAudioPC normally, including any tray instance, and rerun only:
 
 ```powershell
 cmake --install build/windows-release --config Release

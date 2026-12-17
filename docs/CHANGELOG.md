@@ -14,6 +14,10 @@ The format follows a simple staged log.
 
 ## [Unreleased]
 
+-c Configure final artifact output
+- Added a configurable portable package destination read at install time.
+- Updated the application version to 1.2.0.
+
 ### Added
 
 -c Update desktop workspace and stability

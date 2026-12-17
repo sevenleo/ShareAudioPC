@@ -30,7 +30,6 @@ The desktop repository can be checked out into `ShareAudio/ShareAudioPC/` alongs
 Current implementation:
 
 - Language: C++20.
-- Current project version: `1.1.0`.
 - Version source: `CMakeLists.txt` defines `PROJECT_VERSION`, which is exported as `SHAREAUDIO_VERSION` and displayed by the CLI, GUI footer, General tab, and copied diagnostics. This application version is independent from the native `SAL1` wire-protocol version, which remains `1` for compatibility.
 - Build system: CMake with Windows presets currently present.
 - Audio backend: miniaudio.
@@ -980,7 +979,7 @@ cmake --build --preset windows-release
 cmake --install build/windows-release --config Release
 ```
 
-The install step creates the portable folder `release` at the repository root. It installs `shareaudio_cli.exe`, `shareaudio_gui.exe`, `shareaudio.cfg.example`, and runs `windeployqt.exe` to place the required Qt DLLs, plugins, and MinGW compiler runtime DLLs next to the GUI executable.
+The install step reads `CUSTOM_RELEASE_FOLDER` from the project-root `.env` and installs the portable package there. Without a value, it uses `release` at the repository root. Relative paths resolve from the project root. It installs `shareaudio_cli.exe`, `shareaudio_gui.exe`, `shareaudio.cfg.example`, and runs `windeployqt.exe` to place the required Qt DLLs, plugins, and MinGW compiler runtime DLLs next to the GUI executable.
 
 Last verified Windows debug commands in this workspace:
 
@@ -1011,14 +1010,14 @@ CLI:
 GUI:
 
 - Depends on Qt DLLs/plugins unless Qt is statically linked.
-- Current packaging path is the full root `release` folder after `cmake --install`.
+- The packaging path is `CUSTOM_RELEASE_FOLDER` from `.env`, or the root `release` folder when unset.
 - Copy the complete `release` folder to the target computer; the GUI requires its Qt DLLs/plugins and the deployed `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, and `libwinpthread-1.dll` MinGW runtimes.
 - Opus is linked statically; development artifacts such as Opus `lib/` and `include/` directories are not part of the portable release folder.
 
 Single-file GUI distribution options:
 
-- Enigma Virtual Box: select `release/shareaudio_gui.exe`, add all required files/folders from `release/`, and produce a boxed executable such as `shareaudio_gui_boxed.exe`.
-- SFX archive: use 7-Zip or WinRAR to extract `release/` to a temp directory, run `shareaudio_gui.exe`, and clean up on exit.
+- Enigma Virtual Box: select `shareaudio_gui.exe` in the selected package directory and add all required files/folders from that directory, and produce a boxed executable such as `shareaudio_gui_boxed.exe`.
+- SFX archive: use 7-Zip or WinRAR to extract the selected package directory to a temp directory, run `shareaudio_gui.exe`, and clean up on exit.
 - Static Qt build: rebuild Qt with static configuration and link Qt into the GUI. This is native but slow to set up and can take several hours to compile.
 
 ## Platform Status
@@ -1031,7 +1030,7 @@ Status:
 - CLI release builds can produce portable executables.
 - GUI release build verified with MinGW 13.1.0 and Qt 6.6.3.
 - `windeployqt.exe` packaging verified.
-- The portable install includes the GUI executable, Qt runtime/plugins, MinGW compiler runtimes, CLI executable, and `shareaudio.cfg.example` in the root `release` directory.
+- The portable install includes the GUI executable, Qt runtime/plugins, MinGW compiler runtimes, CLI executable, and `shareaudio.cfg.example` in the selected package directory.
 - `logo.ico` is embedded in the GUI executable.
 - Qt resources are embedded through AUTORCC.
 - The Windows GUI links `Dwmapi` for native title-bar appearance control; the rest of the GUI theme remains implemented in Qt stylesheet code.
@@ -1158,7 +1157,7 @@ Audio dropouts:
 
 GUI fails on another Windows machine:
 
-- Verify the complete `release/` folder was copied, not only `shareaudio_gui.exe`.
+- Verify the complete selected package directory was copied, not only `shareaudio_gui.exe`.
 - Verify Qt DLLs and the `platforms/` plugin folder are present.
 - Regenerate the release folder with `cmake --install build/windows-release --config Release`.
 

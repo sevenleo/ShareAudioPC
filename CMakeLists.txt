@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(ShareAudioLite
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Cross-platform low-latency LAN audio transmitter and receiver"
     LANGUAGES CXX
 )
@@ -142,6 +142,8 @@ if(SHAREAUDIO_ENABLE_TESTS)
 endif()
 
 # Install rules for portable release packaging
+configure_file(cmake/ReleaseDestination.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/ReleaseDestination.cmake" @ONLY)
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/ReleaseDestination.cmake")
 if(SHAREAUDIO_ENABLE_CONSOLE_UI)
     install(TARGETS shareaudio_cli DESTINATION .)
 endif()
@@ -175,3 +177,11 @@ if(SHAREAUDIO_ENABLE_DESKTOP_UI)
 endif()
 
 install(FILES shareaudio.cfg.example DESTINATION .)
+if(SHAREAUDIO_ENABLE_CONSOLE_UI AND NOT CMAKE_CROSSCOMPILING)
+    install(CODE "
+        execute_process(COMMAND \"\${CMAKE_INSTALL_PREFIX}/$<TARGET_FILE_NAME:shareaudio_cli>\" help RESULT_VARIABLE _smoke_result)
+        if(NOT _smoke_result EQUAL 0)
+            message(FATAL_ERROR \"Installed CLI smoke check failed: \${_smoke_result}\")
+        endif()
+    ")
+endif()
