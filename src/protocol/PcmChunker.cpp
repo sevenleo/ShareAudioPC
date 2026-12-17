@@ -5,7 +5,7 @@
 namespace shareaudio {
 
 PcmChunker::PcmChunker(AudioMode mode)
-    : PcmChunker(packet_size_for_mode(mode))
+    : PcmChunker(mode == AudioMode::Efficient ? Defaults::opus_pcm_frame_bytes : packet_size_for_mode(mode))
 {
 }
 

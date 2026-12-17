@@ -2,6 +2,10 @@
 
 This document describes the verified Windows build path. The repository presets use the bundled MinGW 13.1.0 and Qt 6.6.3 paths under `qt6`, enable CLI, GUI, tests, and libopus, and keep FetchContent updates disconnected.
 
+## Workspace Location
+
+In a shared ShareAudio checkout, open the `ShareAudioPC/` repository root before running these commands. The repository can also be built independently. After relocating an existing checkout, regenerate the CMake build directories because they contain absolute paths. Keep the local Qt/MinGW installation, third-party sources, portable releases, and runtime configuration.
+
 ## Prerequisites
 
 - CMake `3.24` or newer available on `PATH`.

@@ -44,7 +44,6 @@ private:
     void apply_theme();
     void update_native_title_bar();
     void setup_tray();
-    void update_layout_visibility();
     void set_tray_mode(bool enabled);
     void show_from_tray();
     void hide_to_tray();
@@ -98,15 +97,12 @@ private:
     QListWidget* recent_devices_list_ {};
     QPlainTextEdit* log_view_ {};
     QGroupBox* status_panel_ {};
-    QGroupBox* sharing_panel_ {};
-    QGroupBox* receiver_panel_ {};
     QCheckBox* tray_mode_checkbox_ {};
     QCheckBox* follow_system_volume_checkbox_ {};
     QCheckBox* mute_local_audio_checkbox_ {};
 
     QPushButton* start_share_button_ {};
     QPushButton* connect_button_ {};
-    QPushButton* toggle_mode_button_ {};
     QPushButton* help_footer_button_ {};
     QSlider* volume_slider_ {};
     QTabWidget* tabs_ {};
@@ -117,10 +113,6 @@ private:
     QAction* toggle_window_action_ {};
     QAction* tray_mode_action_ {};
     QAction* exit_action_ {};
-    QWidget* server_advanced_widget_ {};
-    QWidget* client_advanced_widget_ {};
-    QWidget* simple_spacer_ {};
-    bool advanced_mode_ { false };
     bool tray_available_ { false };
     bool dark_mode_ { false };
     bool tray_mode_ { false };

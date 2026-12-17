@@ -85,6 +85,10 @@ Result<TcpSocket> TcpSocket::connect_to(const std::string& host, std::uint16_t p
         return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, asio_error_message("connect", connect_error)));
     }
 
+    // Disable Nagle so small audio packets are sent immediately instead of being coalesced.
+    asio::error_code no_delay_error;
+    socket->set_option(Tcp::no_delay(true), no_delay_error);
+
     return Result<TcpSocket>::success(TcpSocket(std::move(io), std::move(socket)));
 }
 
@@ -204,7 +208,10 @@ Result<void> TcpTransmitterServer::start(std::uint16_t port, ClientHandler handl
     running_ = true;
     accept_thread_ = std::thread([this, handler = std::move(handler)] {
         while (running_) {
-            auto client_socket = std::make_shared<TcpSocket::Tcp::socket>(*io_);
+            // Each accepted client gets its own io_context so concurrent handler
+            // threads never restart/run a shared context (that is a data race).
+            auto client_io = std::make_shared<asio::io_context>();
+            auto client_socket = std::make_shared<TcpSocket::Tcp::socket>(*client_io);
             asio::error_code accept_error;
             acceptor_->accept(*client_socket, accept_error);
 
@@ -215,8 +222,12 @@ Result<void> TcpTransmitterServer::start(std::uint16_t port, ClientHandler handl
                 continue;
             }
 
+            // Disable Nagle so small audio packets are sent immediately.
+            asio::error_code no_delay_error;
+            client_socket->set_option(TcpSocket::Tcp::no_delay(true), no_delay_error);
+
             ++accepted_clients_;
-            std::shared_ptr<TcpSocket> socket(new TcpSocket(io_, std::move(client_socket)));
+            std::shared_ptr<TcpSocket> socket(new TcpSocket(std::move(client_io), std::move(client_socket)));
             std::scoped_lock lock(client_threads_mutex_);
             client_threads_.emplace_back([handler, socket] {
                 handler(socket);

@@ -57,10 +57,10 @@ This checklist contains only remaining project work. Completed implementation hi
 - [ ] Verify GUI default playback device selection on a clean Windows profile.
 - [ ] Verify CLI `shareaudio.cfg` zero-argument server autostart in a release folder.
 - [ ] Verify CLI `shareaudio.cfg` zero-argument client autostart in a release folder.
-- [ ] Verify Simple mode at its `830x350` target, its `800x340` minimum, maximized, and on a `1366x768` display in both themes.
-- [ ] Verify Advanced mode at its `1100x760` target, its `1000x640` minimum, maximized, and at `1366x768` and `1920x1080` in both themes.
-- [ ] Verify the Connection Status, Server, and Client groups remain compact at the top in Simple mode, the footer remains at the bottom, and no excess height is distributed inside the groups.
-- [ ] Verify Advanced mode hides the Simple spacer and lets `Network & Hardware`, `Diagnostics & Help`, and `General` absorb the available vertical space.
+- [ ] Verify the four-tab workspace at its `1100x760` target and `1000x640` minimum, maximized, and on `1366x768` and `1920x1080` displays in both themes.
+- [ ] Verify Home contains exactly the independent Server and Client Start/Stop/Connect/Disconnect controls, while the global status strip and footer remain visible on every tab.
+- [ ] Verify Server and Client configuration tabs preserve independent session controls and Extra contains one scrollable page with General, Client, and Server groups.
+- [ ] Verify Network & Hardware and Diagnostics & Help remain General subsections and no duplicate controls or labels appear across tabs.
 - [ ] Verify `State`, `Local IP`, `Port`, `Receiver`, and `Msg` values remain immediately beside their captions at normal and maximized widths.
 - [ ] Verify `AudioMode`, `Audio Device`, and `Audio Speaker` each have exactly one visible label with no overlap in light and dark themes.
 - [ ] Verify `Start` and `Connect` begin at the same horizontal coordinate, have the same enlarged width, show the green Play icon/state, and never truncate.
@@ -69,7 +69,7 @@ This checklist contains only remaining project work. Completed implementation hi
 - [ ] Verify GUI state text for Idle, Sharing, Connecting, Listening, Sharing + Connecting, and Sharing + Listening; verify errors appear independently in `Msg`.
 - [ ] Verify keyboard focus, hover, pressed, disabled, and error treatment in both themes.
 - [ ] Verify `THEME=light|dark` startup, runtime theme toggling, and light/dark focus, hover, disabled, error, Sharing, and Receiver states.
-- [ ] Verify Windows GUI `Follow system volume` remains visible in simple and advanced modes.
+- [ ] Verify Windows GUI `Follow system volume` remains visible on every tab.
 - [ ] Verify toggling `Follow system volume` on and off during active Windows sharing without interrupting connected receivers.
 - [ ] Verify Full VolumeMode ignores Windows master-volume and mute changes.
 - [ ] Verify System VolumeMode follows Windows master volume at maximum, intermediate, zero, and mute settings.

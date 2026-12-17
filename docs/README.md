@@ -21,12 +21,16 @@ The original idea was a Windows-native C#/WinUI application. The current impleme
 
 This file is the consolidated technical reference for the project. Recent change history is in `docs/CHANGELOG.md`; planned work is in `docs/PLAN.md`.
 
+## Local Workspace
+
+The desktop repository can be checked out into `ShareAudio/ShareAudioPC/` alongside `ShareAudio/ShareAudioMobile/`. Both projects retain independent Git repositories and can also be checked out separately. Run desktop Git, CMake, and build commands from the desktop repository root. See the [build guide](BUILD.md) for setup and validation.
+
 ## Implementation Snapshot
 
 Current implementation:
 
 - Language: C++20.
-- Current project version: `1.0.0`.
+- Current project version: `1.1.0`.
 - Version source: `CMakeLists.txt` defines `PROJECT_VERSION`, which is exported as `SHAREAUDIO_VERSION` and displayed by the CLI, GUI footer, General tab, and copied diagnostics. This application version is independent from the native `SAL1` wire-protocol version, which remains `1` for compatibility.
 - Build system: CMake with Windows presets currently present.
 - Audio backend: miniaudio.
@@ -44,8 +48,8 @@ Current implementation:
 - Persistence: recent devices and config JSON helpers.
 - Portable startup config: `shareaudio.cfg` next to executable.
 - Single-instance behavior: PID lock file handling.
-- GUI: Qt Widgets, simple/advanced layout, system tray support, embedded icon/resources, default device pre-selection.
-- GUI visual system: compact three-line Qt dashboard restored from commit `8df3daec`, with stacked transmitter/receiver cards, advanced tabs, persistent footer, and matching light/dark palettes.
+- GUI: Qt Widgets, four-tab layout, system tray support, embedded icon/resources, default device pre-selection.
+- GUI visual system: Qt dashboard with Home, Server, Client, and Extra tabs, persistent footer, and matching light/dark palettes.
 
 Implemented components include:
 
@@ -107,7 +111,7 @@ Important source files:
 - `src/platform/LocalIp.cpp`: local IP enumeration and self-connection support.
 - `src/storage/RecentDevices.cpp`: recent device/IP persistence.
 - `src/ui/ConsoleUi.cpp`: CLI commands and help text.
-- `src/gui/MainWindow.cpp`: Qt dashboard, simple/advanced mode, config prefill, and UI actions.
+- `src/gui/MainWindow.cpp`: Qt dashboard, four-tab workspace, config prefill, and UI actions.
 - `src/gui/Theme.cpp`: static Qt stylesheets for the light and dark palettes, including object-name-based primary Start/Stop button styling.
 
 ## Repository Documentation Policy
@@ -187,32 +191,16 @@ Removed legacy flags:
 
 The GUI uses the same Qt-free `SessionController` as the CLI. It is not a separate runtime implementation.
 
-The GUI uses the compact Qt dashboard structure restored from commit `8df3daec`: a connection-status row, a transmitter row, a receiver row, advanced tabs, and a persistent footer. Light and dark themes use the same geometry and behavior. Start/Connect actions use the same green Play treatment, Stop/Disconnect use the same red Stop treatment, and secondary actions retain the palette's blue button treatment.
+The GUI is a single resizable Qt Widgets workspace with a global Connection Status strip, four tabs, and a persistent footer. It defaults to `1100x760` with a `1000x640` minimum. The tabs are:
 
-Simple mode:
+- **Home:** exactly two grouped independent toggle controls, Server `Start`/`Stop` and Client `Connect`/`Disconnect`.
+- **Server:** transmitter configuration and controls.
+- **Client:** receiver configuration and controls.
+- **Extra:** one scrollable page with exactly three visual groups, General, Client, and Server. Complex device and monitoring controls are grouped here; Network & Hardware and Diagnostics & Help are General subsections.
 
-- Opens at `830x350`, with minimum `800x340`.
-- Keeps the global state, local IP, TCP port, receiver summary, inline `Msg` field, Sharing action, Receiver host/action, `Follow system volume`, `Mute local audio`, and `Minimize to tray` visible.
-- Uses the original `Connection Status` group followed by stacked `Server (Transmitter)` and `Client (Receiver)` cards.
-- Sharing and Receiver remain independent and can run simultaneously.
-- Keeps the three cards at their natural compact height near the top. A single expanding spacer absorbs excess height and leaves the footer at the bottom when the window is taller than the target size.
-- Places each status value immediately after its caption instead of distributing values across the whole row. A fixed `20 px` gap separates field pairs; the status row has no action button.
-- Uses the labels `Transmit Audio:` and `Receive Audio:` at the same fixed width. The `Start` and `Connect` buttons therefore begin at the same horizontal coordinate.
-- Uses a shared fixed action width sized to accommodate the longest state label and then doubled for comfortable padding. `Start`, `Stop`, `Connect`, and `Disconnect` do not resize or shift when state changes.
-- Orders the receiver row as label, action button, then flexible transmitter IP field. The IP field receives the remaining horizontal space.
+The status strip and footer remain visible on every tab. Sharing and Receiver remain independent and can run simultaneously. Light and dark themes use the same geometry and behavior. Start/Connect actions use the same green Play treatment, Stop/Disconnect use the same red Stop treatment. `Start`, `Stop`, `Connect`, and `Disconnect` use a shared fixed width and do not resize or shift when state changes. Enter the receiver host on Client, then connect from Home. Every setting has one authoritative form label.
 
-Advanced mode:
-
-- Opens at `1100x760`, with minimum `1000x640`.
-- Extends the same stacked three-line dashboard with the original tabbed advanced area.
-- Adds the exact AudioMode options `Balanced (Recommended)`, `Fast (Low Latency)`, and `Efficient (Low Data)`.
-- Adds capture/playback device selection, refresh actions, connected-client count, detected stream mode, current applied system-volume gain, and an informational volume slider without moving the primary Simple controls.
-- Shows the `Network & Hardware` tab with local IPs, recent hosts, and audio-device lists.
-- Shows the `Diagnostics & Help` tab with real transport counters, event logs, copy diagnostics, and help.
-- Adds a `General` tab with application metadata and keeps the tray/footer actions visible independently of the selected tab.
-- Hides the Simple-mode expanding spacer and lets the advanced tab widget absorb extra vertical height.
-- Splits each Server/Client row in a `3:2` proportion between always-visible primary controls and the advanced form.
-- Uses one `QFormLayout` label per advanced field. `AudioMode`, `Audio Device`, and `Audio Speaker` no longer have legacy summary labels layered over them.
+The Server tab exposes the exact AudioMode options `Balanced (Recommended)`, `Fast (Low Latency)`, and `Efficient (Low Data)`, capture-device selection, connected-client count, current applied system-volume gain, an informational volume slider, and Windows-only `Follow system volume` and `Mute local audio`. The Client tab exposes the transmitter host, playback-device selection, and detected stream mode. The Extra tab provides local IPs, recent hosts, device lists, refresh/copy actions, live transport counters, event logs, diagnostics copy, help, and application metadata.
 
 GUI behavior:
 
@@ -230,7 +218,7 @@ GUI behavior:
 - The GUI embeds `logo.png` and `logo.svg` through Qt resources and CMake AUTORCC.
 - The GUI can keep running in the system tray when minimized or closed if tray mode is enabled.
 - The footer provides a runtime-only `Dark Theme`/`Light Theme` button; it changes colors without changing the active layout or sessions.
-- The footer places the fixed-width `Show Advanced Options` / `Hide Advanced Options` button between the theme button and `Help`. Its `220 px` width keeps the longer label readable in either state.
+- The footer provides application version, `Minimize to tray`, `Dark Theme` / `Light Theme`, and `Help` on every tab.
 - On Windows, the GUI synchronizes the native title bar with the selected light or dark theme through Desktop Window Manager; on Linux, the desktop environment owns the outer decoration.
 - The GUI does not display simulated CPU, latency, packet-loss, codec, interface-name, or static health values.
 - The status `State` text comes from the shared session mode: `Idle`, `Sharing`, `Connecting`, `Listening`, `Sharing + Connecting`, or `Sharing + Listening`. Errors are shown separately in `Msg`; they do not replace the session mode.
@@ -1205,21 +1193,21 @@ The initial project prompt proposed a C#/.NET/WinUI or WPF Windows application u
 | Status strip | Port | Shows the active/default TCP port, normally `33777`. |
 | Status strip | Receiver | Shows the receiver host with `(Connecting)` or `(Listening)` while active; otherwise `-`. |
 | Status strip | Msg | Displays `last_error` in the error color when present. Its value widget is hidden when there is no error. |
-| Sharing | Start/Stop | Starts or stops transmission with the selected AudioMode, capture device, and VolumeMode. Sharing and receiving remain independent. |
-| Sharing | AudioMode | Advanced mode selects Balanced (Recommended), Fast (Low Latency), or Efficient (Low Data). Efficient requires libopus. |
-| Sharing | Capture Device | Selects the capture/loopback source. The refresh button repopulates capture and playback devices. |
-| Sharing | Follow system volume | Windows-only toggle between System and Full VolumeMode; it remains changeable during sharing. |
-| Sharing | Mute local audio | Windows-only endpoint mute while remote streaming continues; mutually exclusive with system-volume tracking. |
-| Receiver | Transmitter IP | Accepts an IP/hostname; empty input is rejected before connecting. Disabled while listening. |
-| Receiver | Connect/Disconnect | Starts or stops the receiver, which detects SAL1 or HTTP metadata and displays the detected mode. |
-| Receiver | Playback Device | Advanced mode selects the playback output and locks it while listening. |
-| Network & Hardware | IP and recent-host lists | Refreshes local addresses, copies a selected IP, and double-clicks a recent transmitter into the host field without starting a session. |
-| Network & Hardware | Audio Devices | Lists capture sources and playback speakers; refresh updates both lists and selectors. |
-| Diagnostics & Help | Counters/logs | Shows runtime bytes, packets, dropped packets, jitter-buffer bytes, underruns, and controller event logs. |
-| Diagnostics & Help | Copy Diagnostics | Copies version, state, modes, gain/tracking, mute state, host, counters, IPs, errors, and logs. |
-| Footer/tray | Tray, theme, mode, help | Tray mode hides on minimize/close; theme toggles only for the current process; Advanced/Simple changes visible detail; Help opens a compact dialog with a clickable link to the official GitHub project page. |
+| Server | Start/Stop | Starts or stops transmission with the selected AudioMode, capture device, and VolumeMode. Sharing and receiving remain independent. |
+| Server | AudioMode | Selects Balanced (Recommended), Fast (Low Latency), or Efficient (Low Data). Efficient requires libopus. |
+| Server | Capture Device | Selects the capture/loopback source. The refresh button repopulates capture and playback devices. |
+| Server | Follow system volume | Windows-only toggle between System and Full VolumeMode; it remains changeable during sharing. |
+| Server | Mute local audio | Windows-only endpoint mute while remote streaming continues; mutually exclusive with system-volume tracking. |
+| Client | Transmitter IP | Accepts an IP/hostname; empty input is rejected before connecting. Disabled while listening. |
+| Client | Connect/Disconnect | Starts or stops the receiver, which detects SAL1 or HTTP metadata and displays the detected mode. |
+| Client | Playback Device | Selects the playback output and locks it while listening. |
+| Extra / Network & Hardware | IP and recent-host lists | Refreshes local addresses, copies a selected IP, and double-clicks a recent transmitter into the host field without starting a session. |
+| Extra / Network & Hardware | Audio Devices | Lists capture sources and playback speakers; refresh updates both lists and selectors. |
+| Extra / Diagnostics & Help | Counters/logs | Shows runtime bytes, packets, dropped packets, jitter-buffer bytes, underruns, and controller event logs. |
+| Extra / Diagnostics & Help | Copy Diagnostics | Copies version, state, modes, gain/tracking, mute state, host, counters, IPs, errors, and logs. |
+| Footer/tray | Tray, theme, help | Tray mode hides on minimize/close; theme toggles only for the current process; Help opens a compact dialog with a clickable link to the official GitHub project page. |
 
-Session-mode precedence is combined sharing/listening, sharing, connecting, listening, then idle. `last_error` is rendered independently in `Msg` and does not replace the session mode. The transmitter and receiver remain independent stacked rows in both modes; advanced mode reveals their selectors plus the Network & Hardware, Diagnostics & Help, and General tabs.
+Session-mode precedence is combined sharing/listening, sharing, connecting, listening, then idle. `last_error` is rendered independently in `Msg` and does not replace the session mode. The transmitter and receiver remain independent controls across the Home, Server, and Client tabs; Extra provides the shared complex settings and monitoring subsections.
 
 #### CLI command and output contract
 

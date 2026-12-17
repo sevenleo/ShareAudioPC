@@ -15,63 +15,34 @@ Both functions may be active simultaneously. This is not a relay application and
 
 The default TCP port is **33777**. The application uses English labels and controls.
 
-## Workspace Modes And Window Structure
+## Single-Mode Tabbed Workspace
 
-The GUI is one desktop workspace with two presentation modes. **Simple** and **Advanced** are not separate applications and must not create separate navigation flows. Advanced mode reveals additional controls inside the same Sharing and Receiver areas and reveals the diagnostic tabs below them.
+The GUI is one resizable desktop workspace with no presentation modes and no mode-switching control. Every tab shares the same global **Connection Status** strip, tab bar, and persistent footer. The initial tab is **Home**. The tab bar contains **Home**, **Server**, **Client**, and **Extra**.
 
-The common window structure is:
+The window defaults to `1100x760`, has a minimum size of `1000x640`, and remains resizable. The layout must remain readable at laptop resolutions such as `1366x768` and at `1920x1080`.
 
-1. **Connection Status** at the top.
-2. **Server (Transmitter)** panel.
-3. **Client (Receiver)** panel.
-4. Advanced-only tab area.
-5. Persistent footer with application version and **Minimize to tray**.
+The global window structure is:
 
-The Sharing and Receiver panels are independent. Both action buttons must remain available at the same time, including when both sessions are active. Starting or stopping one service must not hide, disable, or replace the controls of the other service.
+1. **Connection Status** strip with `State`, `Local IP`, `Port`, `Receiver`, and inline `Msg`.
+2. Tab bar containing **Home**, **Server**, **Client**, and **Extra**.
+3. Persistent footer with application version, theme control, **Minimize to tray**, and `Help`.
 
-### Simple Mode
+The status captions and values are paired immediately beside each other with consistent spacing. The `Msg` value is shown only when `last_error` exists; it must not compress the other status fields or replace the session state. The status strip and footer remain visible on every tab.
 
-Simple Mode is the default compact workspace for frequent everyday operation. It must allow a user to start transmitting or connect to a transmitter without opening another screen or understanding advanced audio settings.
+**Home** is the initial tab and contains exactly two grouped independent toggle controls:
 
-Target dimensions are approximately `830x350`, with a minimum of `800x340` when the display permits. The layout must remain readable at laptop resolutions such as `1366x768`.
+- **Server (Transmitter)** with `Start`, changing to `Stop` while active.
+- **Client (Receiver)** with `Connect`, changing to `Disconnect` while connecting or listening.
 
-Simple Mode must show:
+Both action buttons remain available at the same time, including when both sessions are active. Starting or stopping one service must not hide, disable, or replace the other service's control.
 
-- **Connection Status** with `State`, `Local IP`, `Port`, `Receiver`, and inline `Msg`.
-- Status captions and values paired immediately beside each other, with consistent space between field pairs and expansion only before the Advanced mode toggle.
-- The `Msg` value shown only when `last_error` exists. It must not compress the other status fields or replace the session state.
-- **Server (Transmitter)** with the primary button `Start`, changing to `Stop` while active.
-- On Windows, the checkboxes `Follow system volume` and `Mute local audio` in the Sharing panel.
-- **Client (Receiver)** with the primary button `Connect`, changing to `Disconnect` while connecting or listening, followed by the flexible `Transmitter IP` field.
-- The footer checkbox `Minimize to tray`, always visible regardless of the current mode.
-- The footer button `Show Advanced Options`, changing to `Hide Advanced Options` in Advanced Mode, placed between the theme button and `Help` with enough fixed width for either label.
+**Server** is the transmitter configuration tab. **Client** is the receiver configuration tab. **Extra** is one scrollable page with exactly three visual groups:
 
-Simple Mode must not display the Network & Hardware or Diagnostics & Help tabs. It must not duplicate AudioMode, device selectors, host fields, or session buttons in a second location.
+- **General:** application name, version, default port, plus `Network & Hardware` and `Diagnostics & Help` subsections.
+- **Client:** complex receiver settings including `Audio Speaker`, device lists, and detected `Stream Mode`, showing `-` before metadata is available.
+- **Server:** complex transmitter settings including `AudioMode`, `Audio Device`, connected `Clients`, current system-volume percentage, informational disabled volume slider, and Windows-only `Follow system volume` and `Mute local audio`.
 
-The three primary groups use their natural compact height at the top of the window. Excess vertical space belongs to one spacer below the groups, while the footer stays anchored at the bottom.
-
-### Advanced Mode
-
-Advanced Mode is the full operational workspace for setup, device selection, troubleshooting, and monitoring. It preserves the complete Simple Mode action surface at the top and adds detailed controls without replacing the primary buttons.
-
-Target dimensions are approximately `1100x760`, with a normal minimum of `1000x640`. The current implementation requests these dimensions directly; it does not clamp them against the available screen geometry. The layout must be manually verified at `1366x768` and `1920x1080`.
-
-Advanced Mode must show the same **Session Status**, **Sharing (Transmitter)**, **Receiver**, and footer elements as Simple Mode. The additional controls are:
-
-- Sharing `AudioMode` selector with exactly:
-  - `Balanced (Recommended)`;
-  - `Fast (Low Latency)`;
-  - `Efficient (Low Data)`.
-- Sharing `Audio Device` selector for the capture/loopback source.
-- Sharing `Clients` value showing the connected receiver count.
-- Sharing read-only current system-volume percentage and informational disabled slider.
-- Receiver `Audio Speaker` selector for the playback output.
-- Receiver `Stream Mode` value showing the detected sender mode, or `-` before metadata is available.
-- The `Network & Hardware` tab.
-- The `Diagnostics & Help` tab.
-- The `General` tab with application name, version, and default port.
-
-Advanced mode hides the Simple-mode expanding spacer and lets the tab widget absorb excess vertical space. The Server and Client rows each divide their always-visible controls and advanced form in a `3:2` horizontal proportion. Every advanced value has one authoritative form label; legacy summary labels must not be reintroduced over `AudioMode`, `Audio Device`, or `Audio Speaker`.
+The `AudioMode` selector has exactly `Balanced (Recommended)`, `Fast (Low Latency)`, and `Efficient (Low Data)`. The `Network & Hardware` subsection provides local IPs, refresh and copy actions, recent hosts, capture sources, playback outputs, and device refresh. The `Diagnostics & Help` subsection provides live metrics, the event log, diagnostics copy, and help. Each value has one authoritative form label; no duplicate summary labels may be added over `AudioMode`, `Audio Device`, or `Audio Speaker`.
 
 Controls must be disabled only according to the session they affect:
 
@@ -91,7 +62,11 @@ The following inventory is the minimum functional surface expected in the design
 | Network & Hardware | Local IP list, `Refresh`, `Copy Selected IP`, recent hosts, capture source list, playback output list, `Refresh Devices List` |
 | Diagnostics & Help | Bytes Sent, Packets Produced, Packets Dropped, Bytes Received, Bytes Played, Jitter Buffer Bytes, Playback Underruns, event log, `Copy Diagnostics to Clipboard`, `Help Guide` |
 | General | Application name, version, and default port |
-| Footer | `Minimize to tray`, application version, `Dark Theme` / `Light Theme`, fixed-width `Show Advanced Options` / `Hide Advanced Options`, and `Help` |
+| Home | Grouped Server `Start` / `Stop` and Client `Connect` / `Disconnect` controls |
+| Server | Transmitter configuration and controls |
+| Client | Receiver configuration and controls |
+| Extra | One scrollable page with General, Client, and Server visual groups; Network & Hardware and Diagnostics & Help are subsections of General |
+| Footer | `Minimize to tray`, application version, `Dark Theme` / `Light Theme`, and `Help` |
 | System tray | `Show Window` / `Hide Window`, checkable `Minimize to tray`, `Exit` |
 
 The design must include visual states for every toggle action:
@@ -120,40 +95,31 @@ Sharing and Receiver have independent action-button states so a combined state n
 
 Design the following as one coherent desktop application:
 
-1. **Simple workspace**
-   - Compact default view for everyday use.
-   - A top status strip showing overall state, local/transmitter IP context, receiver host when connected, TCP port, and the most recent error in the inline `Msg` field.
-   - A clearly separated **Sharing** area with a Start / Stop control.
-   - A clearly separated **Receiver** area with a transmitter IP input and Connect / Disconnect control.
-   - Both areas must remain usable simultaneously. Starting Sharing must not visually disable Receiver, and vice versa.
-   - On Windows, include the optional checkboxes **Follow system volume** and **Mute local audio** in the Sharing area.
-   - A persistent footer control: **Minimize to tray**.
-   - A compact control to switch to and from Advanced mode.
+1. **Home tab**
+   - Initial tab with exactly two grouped independent toggle controls: Server Start / Stop and Client Connect / Disconnect.
+   - Both controls remain usable simultaneously, including while both sessions are active.
 
-2. **Advanced workspace**
-   - Keep the same Sharing and Receiver controls visible at the top; do not make core session actions disappear inside tabs.
-   - Add advanced controls for Sharing:
-     - **AudioMode** selector with exactly these options:
-       - Balanced (Recommended)
-       - Fast (Low Latency)
-       - Efficient (Low Data)
-     - Capture/loopback audio device selector.
-     - Connected-client count.
-     - Follow system volume and Mute local audio checkboxes on Windows only.
-   - Add advanced controls for Receiver:
-     - Transmitter host/IP field.
-     - Playback audio device selector.
-     - Detected stream AudioMode.
+2. **Server tab**
+   - Transmitter configuration and controls.
+   - AudioMode, capture device, connected clients, system-volume controls, and diagnostics-related transmitter values.
+
+3. **Client tab**
+   - Receiver configuration and controls.
+   - Transmitter host, playback device, detected stream mode, and receiver actions.
+
+4. **Extra tab**
+   - One scrollable page with exactly three visual groups: General, Client, and Server.
+   - Put all configuration, device, mode, network, diagnostics, and help controls in these groups; do not duplicate the Home actions.
    - Show that device and AudioMode controls become unavailable only for the active session they affect, while the other independent session remains controllable.
 
-3. **Network & Hardware view**
+5. **Network & Hardware subsection**
    - Local IP address list with refresh and copy-selected-IP actions.
    - Recent transmitter hosts; selecting one should make it easy to reuse in the Receiver host field.
    - Capture source list and playback output list.
    - Refresh devices action.
    - Present device lists for scanning, not as decorative cards.
 
-4. **Diagnostics & Help view**
+6. **Diagnostics & Help subsection**
    - Live transmission and reception metrics:
      - bytes sent and received;
      - packets produced and dropped;
@@ -168,7 +134,7 @@ Design the following as one coherent desktop application:
      - current applied system-volume gain;
      - tracking state: active, fallback, unsupported, or disabled.
 
-5. **System tray**
+7. **System tray**
    - A persistent tray icon whose tooltip includes the current session state.
    - Tray menu with:
      - Show Window / Hide Window;
@@ -177,7 +143,7 @@ Design the following as one coherent desktop application:
    - When tray mode is enabled, minimizing or closing the window hides it without stopping active audio sessions.
    - Single-clicking or double-clicking the tray icon restores the window.
 
-6. **Startup and error states**
+8. **Startup and error states**
    - App may start hidden in the tray.
    - Show clear states for idle, sharing, connecting, listening, sharing + connecting, and sharing + listening.
    - Design clear but non-alarming inline error treatment for connection failures, unavailable audio devices, and configuration issues.
@@ -211,19 +177,21 @@ Design the following as one coherent desktop application:
 - `Start`/`Stop` and `Connect`/`Disconnect` must share the same enlarged fixed width, begin at the same horizontal coordinate, and never truncate their text or shift when state changes.
 - Use clear toggle/checkbox semantics for binary options, menus/selectors for option sets, and buttons only for commands.
 - Keep corners modest, around 4–8 px. Do not nest cards inside cards.
-- Support a comfortable compact window and a wider advanced window. The design must remain usable at typical 1366x768 laptop resolution and at 1920x1080.
+- Use the resizable `1100x760` window with a `1000x640` minimum. The design must remain usable at typical 1366x768 laptop resolution and at 1920x1080.
 - Ensure visible keyboard focus, readable contrast, and text that never truncates essential status or control names.
 
 ## Requested Deliverables
 
 Produce a conceptual design package containing:
 
-1. A primary Simple workspace screen.
-2. A primary Advanced workspace screen with Network & Hardware selected.
-3. A Diagnostics & Help screen.
-4. A tray-menu / hidden-to-tray state.
-5. Key state variations for idle, sharing, connecting, listening, sharing + listening, and connection error.
-6. A component inventory for status indicators, session controls, AudioMode selector, device selectors, metric rows, log rows, checkboxes, and tray controls.
-7. Color, typography, spacing, iconography, hover, disabled, selected, warning, error, and active-state guidance.
+1. A primary Home tab screen.
+2. A Server tab screen.
+3. A Client tab screen.
+4. An Extra tab screen with General, Client, and Server groups.
+5. Network & Hardware and Diagnostics & Help subsection states.
+6. A tray-menu / hidden-to-tray state.
+7. Key state variations for idle, sharing, connecting, listening, sharing + listening, and connection error.
+8. A component inventory for status indicators, session controls, AudioMode selector, device selectors, metric rows, log rows, checkboxes, and tray controls.
+9. Color, typography, spacing, iconography, hover, disabled, selected, warning, error, and active-state guidance.
 
 Keep all visible application text in English. Use the exact product name **ShareAudioPC** in the window title and primary brand treatment.

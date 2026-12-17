@@ -10,6 +10,7 @@
 #include "platform/SystemVolume.h"
 #include "protocol/JitterBuffer.h"
 #include "protocol/PcmChunker.h"
+#include "protocol/HttpChunkSize.h"
 #include "protocol/Protocol.h"
 #include "storage/RecentDevices.h"
 #include "app/SingleInstance.h"
@@ -220,6 +221,9 @@ void test_jitter_buffer()
 
 void test_pcm_chunker()
 {
+    expect(shareaudio::http_pcm_chunk_size("1024") == 1024, "HTTP fast chunk size accepted");
+    expect(shareaudio::http_pcm_chunk_size("4294968320") == 2048, "oversized HTTP chunk size falls back to balanced");
+    expect(shareaudio::http_pcm_chunk_size("999999999999999999999999") == 2048, "overflowing HTTP chunk size falls back to balanced");
     shareaudio::PcmChunker chunker(shareaudio::AudioMode::Fast);
     expect(chunker.packet_size() == 1024, "fast chunker packet size");
     chunker.push(std::vector<std::uint8_t>(1000, 1));

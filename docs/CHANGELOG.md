@@ -14,6 +14,13 @@ The format follows a simple staged log.
 
 ## [Unreleased]
 
+### Added
+
+-c Update desktop workspace and stability
+- Reorganized the desktop interface into four tabs and updated network and session handling.
+- Added visible keyboard focus and validated HTTP packet sizes before conversion.
+- Updated the application version to 1.1.0.
+
 ### Fixed
 
 -c Keep one release output
@@ -21,6 +28,9 @@ The format follows a simple staged log.
 
 ### Documentation
 
+-c Align four-tab UI and fixes
+- Documented the single-mode four-tab GUI with global status/footer, independent Home actions, and Server, Client, and Extra settings surfaces.
+- Recorded the related stability and latency fixes while preserving the existing session, tray, diagnostics, and audio behavior.
 - Audited GUI, CLI, startup configuration, and shared-session documentation against the current source.
 - Added detailed GUI control/state and CLI command/output references to `docs/README.md`.
 - Documented the static `All good` status-strip label and tracked its code correction in `docs/FIX.md`.

@@ -24,6 +24,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QShowEvent>
 #include <QSizePolicy>
@@ -175,6 +176,16 @@ MainWindow::~MainWindow()
 void MainWindow::apply_theme()
 {
     setStyleSheet(app_theme_stylesheet(dark_mode_));
+    const auto home_captions = findChildren<QLabel*>("homeCaption");
+    if (!home_captions.isEmpty()) {
+        int title_width = 0;
+        for (auto* caption : home_captions) {
+            title_width = qMax(title_width, caption->sizeHint().width());
+        }
+        for (auto* caption : home_captions) {
+            caption->setFixedWidth(title_width);
+        }
+    }
     if (theme_button_) {
         theme_button_->setText(dark_mode_ ? "Light Theme" : "Dark Theme");
     }
@@ -248,9 +259,11 @@ void MainWindow::build_ui()
 {
     setWindowTitle("ShareAudioPC");
     setWindowIcon(QIcon(":/icon/logo.png"));
-    setMinimumSize(800, 300);
+    setMinimumSize(1000, 640);
+    resize(1100, 760);
 
     auto* central = new QWidget(this);
+    central->setObjectName("centralWidget");
     auto* root = new QVBoxLayout(central);
     root->setContentsMargins(12, 12, 12, 12);
     root->setSpacing(10);
@@ -277,13 +290,6 @@ void MainWindow::build_ui()
     error_label_->setObjectName("errorValue");
     error_label_->setWordWrap(true);
 
-    toggle_mode_button_ = new QPushButton("Show Advanced Options", central);
-    toggle_mode_button_->setFixedWidth(220);
-    connect(toggle_mode_button_, &QPushButton::clicked, this, [this] {
-        advanced_mode_ = !advanced_mode_;
-        update_layout_visibility();
-    });
-
     auto add_status_field = [status_layout, this](const QString& caption, QLabel* value) {
         auto* caption_label = new QLabel(caption, status_panel_);
         caption_label->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
@@ -306,24 +312,26 @@ void MainWindow::build_ui()
 
     root->addWidget(status_panel_);
 
-    // --- LINE 2: Server (Transmitter) Card ---
-    sharing_panel_ = new QGroupBox("Server (Transmitter)", central);
-    sharing_panel_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
-    auto* server_layout = new QHBoxLayout(sharing_panel_);
-    server_layout->setContentsMargins(12, 8, 12, 8);
-    server_layout->setSpacing(10);
+    // --- Primary tab container: Home / Server / Client / Extra ---
+    tabs_ = new QTabWidget(central);
+    tabs_->setObjectName("mainTabs");
+    root->addWidget(tabs_, 1);
 
-    // Left part (Always visible): Title and Start/Stop Button
-    auto* server_simple_widget = new QWidget(sharing_panel_);
-    auto* server_simple_layout = new QHBoxLayout(server_simple_widget);
-    server_simple_layout->setContentsMargins(0, 0, 0, 0);
-    server_simple_layout->setSpacing(10);
+    // --- Tab 0: Home — only the two grouped session toggles ---
+    auto* home_tab = new QWidget(tabs_);
+    home_tab->setObjectName("homeTab");
+    auto* home_layout = new QVBoxLayout(home_tab);
+    home_layout->setContentsMargins(16, 16, 16, 16);
+    home_layout->setSpacing(14);
+    home_layout->addStretch(1);
 
-    auto* server_title_label = new QLabel("Transmit Audio:", server_simple_widget);
-    server_title_label->setStyleSheet("font-weight: bold;");
-    start_share_button_ = new QPushButton("Start", server_simple_widget);
+    auto* server_title_label = new QLabel("Transmit Audio:", home_tab);
+    server_title_label->setObjectName("homeCaption");
+
+    start_share_button_ = new QPushButton("Start", home_tab);
     start_share_button_->setObjectName("startShareButton");
     start_share_button_->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+    start_share_button_->setIconSize(QSize(16, 16));
     start_share_button_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     connect(start_share_button_, &QPushButton::clicked, this, [this] {
         const auto status = controller_.status_snapshot();
@@ -333,10 +341,78 @@ void MainWindow::build_ui()
             start_sharing();
         }
     });
-    server_simple_layout->addWidget(server_title_label);
-    server_simple_layout->addWidget(start_share_button_);
+
+    auto* client_title_label = new QLabel("Receive Audio:", home_tab);
+    client_title_label->setObjectName("homeCaption");
+
+    connect_button_ = new QPushButton("Connect", home_tab);
+    connect_button_->setObjectName("startShareButton");
+    connect_button_->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+    connect_button_->setIconSize(QSize(16, 16));
+    connect_button_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(connect_button_, &QPushButton::clicked, this, [this] {
+        const auto status = controller_.status_snapshot();
+        if (status.receiver_listening || status.receiver_connecting) {
+            stop_listening();
+        } else {
+            start_listening();
+        }
+    });
+
+    connect_button_->setText("Disconnect");
+    const int action_width = 2 * qMax(start_share_button_->sizeHint().width(), connect_button_->sizeHint().width());
+    connect_button_->setText("Connect");
+    start_share_button_->setFixedWidth(action_width);
+    connect_button_->setFixedWidth(action_width);
+
+    auto* home_server_row = new QHBoxLayout();
+    home_server_row->addWidget(server_title_label);
+    home_server_row->addWidget(start_share_button_);
+    home_server_row->addStretch(1);
+    home_layout->addLayout(home_server_row);
+
+    auto* home_client_row = new QHBoxLayout();
+    home_client_row->addWidget(client_title_label);
+    home_client_row->addWidget(connect_button_);
+    home_client_row->addStretch(1);
+    home_layout->addLayout(home_client_row);
+
+    home_layout->addStretch(1);
+    tabs_->addTab(home_tab, "Home");
+
+    // --- Tab 1: Server configuration ---
+    auto* server_tab = new QWidget(tabs_);
+    server_tab->setObjectName("serverTab");
+    auto* server_tab_layout = new QVBoxLayout(server_tab);
+    server_tab_layout->setContentsMargins(16, 16, 16, 16);
+    server_tab_layout->setSpacing(12);
+
+    mode_combo_ = new QComboBox(server_tab);
+    mode_combo_->addItem("Balanced (Recommended)", QVariant::fromValue(static_cast<int>(AudioMode::Balanced)));
+    mode_combo_->addItem("Fast (Low Latency)", QVariant::fromValue(static_cast<int>(AudioMode::Fast)));
+    mode_combo_->addItem("Efficient (Low Data)", QVariant::fromValue(static_cast<int>(AudioMode::Efficient)));
+
+    capture_combo_ = new QComboBox(server_tab);
+
+    clients_label_ = new QLabel("0", server_tab);
+    clients_label_->setObjectName("clientsValue");
+
+    volume_gain_label_ = new QLabel("Current system volume: -", server_tab);
+    volume_slider_ = new QSlider(Qt::Horizontal, server_tab);
+    volume_slider_->setRange(0, 100);
+    volume_slider_->setEnabled(false);
+
+    share_form_ = new QFormLayout();
+    share_form_->setSpacing(6);
+    share_form_->addRow("AudioMode:", mode_combo_);
+    share_form_->addRow("Audio Device:", capture_combo_);
+    share_form_->addRow("Clients:", clients_label_);
+    share_form_->addRow("Volume:", volume_gain_label_);
+    share_form_->addRow("", volume_slider_);
+    server_tab_layout->addLayout(share_form_);
+
 #ifdef _WIN32
-    follow_system_volume_checkbox_ = new QCheckBox("Follow system volume", server_simple_widget);
+    follow_system_volume_checkbox_ = new QCheckBox("Follow system volume", server_tab);
     follow_system_volume_checkbox_->setObjectName("followSystemVolumeCheckbox");
     follow_system_volume_checkbox_->setToolTip(
         "Scale transmitted audio using the selected Windows output device master volume.");
@@ -353,9 +429,9 @@ void MainWindow::build_ui()
         }
         save_config_file(default_config_path(), controller_.config_snapshot());
     });
-    server_simple_layout->addWidget(follow_system_volume_checkbox_);
+    server_tab_layout->addWidget(follow_system_volume_checkbox_);
 
-    mute_local_audio_checkbox_ = new QCheckBox("Mute local audio", server_simple_widget);
+    mute_local_audio_checkbox_ = new QCheckBox("Mute local audio", server_tab);
     mute_local_audio_checkbox_->setObjectName("muteLocalAudioCheckbox");
     mute_local_audio_checkbox_->setToolTip(
         "Mute the selected Windows output device while continuing to stream audio to remote clients.");
@@ -373,236 +449,173 @@ void MainWindow::build_ui()
         }
         save_config_file(default_config_path(), controller_.config_snapshot());
     });
-    server_simple_layout->addWidget(mute_local_audio_checkbox_);
+    server_tab_layout->addWidget(mute_local_audio_checkbox_);
 #endif
-    server_simple_layout->addStretch(1);
-    server_layout->addWidget(server_simple_widget);
+    server_tab_layout->addStretch(1);
+    tabs_->addTab(server_tab, "Server");
 
-    // Right part (Advanced panel)
-    server_advanced_widget_ = new QWidget(sharing_panel_);
-    auto* server_adv_layout = new QHBoxLayout(server_advanced_widget_);
-    server_adv_layout->setContentsMargins(0, 0, 0, 0);
-    server_adv_layout->setSpacing(10);
+    // --- Tab 2: Client configuration ---
+    auto* client_tab = new QWidget(tabs_);
+    client_tab->setObjectName("clientTab");
+    auto* client_tab_layout = new QVBoxLayout(client_tab);
+    client_tab_layout->setContentsMargins(16, 16, 16, 16);
+    client_tab_layout->setSpacing(12);
 
-    mode_combo_ = new QComboBox(server_advanced_widget_);
-    mode_combo_->addItem("Balanced (Recommended)", QVariant::fromValue(static_cast<int>(AudioMode::Balanced)));
-    mode_combo_->addItem("Fast (Low Latency)", QVariant::fromValue(static_cast<int>(AudioMode::Fast)));
-    mode_combo_->addItem("Efficient (Low Data)", QVariant::fromValue(static_cast<int>(AudioMode::Efficient)));
-
-    capture_combo_ = new QComboBox(server_advanced_widget_);
-
-    clients_label_ = new QLabel("0", server_advanced_widget_);
-    clients_label_->setObjectName("clientsValue");
-
-    volume_gain_label_ = new QLabel("Current system volume: -", server_advanced_widget_);
-    volume_slider_ = new QSlider(Qt::Horizontal, server_advanced_widget_);
-    volume_slider_->setRange(0, 100);
-    volume_slider_->setEnabled(false);
-
-    share_form_ = new QFormLayout();
-    share_form_->setSpacing(6);
-    share_form_->addRow("AudioMode:", mode_combo_);
-    share_form_->addRow("Audio Device:", capture_combo_);
-    share_form_->addRow("Clients:", clients_label_);
-    share_form_->addRow("Volume:", volume_gain_label_);
-    share_form_->addRow("", volume_slider_);
-
-    server_adv_layout->addLayout(share_form_);
-    server_layout->addWidget(server_advanced_widget_);
-    server_layout->setStretchFactor(server_simple_widget, 3);
-    server_layout->setStretchFactor(server_advanced_widget_, 2);
-    root->addWidget(sharing_panel_);
-
-    // --- LINE 3: Client (Receiver) Card ---
-    receiver_panel_ = new QGroupBox("Client (Receiver)", central);
-    receiver_panel_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
-    auto* listen_layout = new QHBoxLayout(receiver_panel_);
-    listen_layout->setContentsMargins(12, 8, 12, 8);
-    listen_layout->setSpacing(10);
-
-    // Left part (Always visible): Input and Connect Button
-    auto* client_simple_widget = new QWidget(receiver_panel_);
-    auto* client_simple_layout = new QHBoxLayout(client_simple_widget);
-    client_simple_layout->setContentsMargins(0, 0, 0, 0);
-    client_simple_layout->setSpacing(10);
-
-    auto* client_title_label = new QLabel("Receive Audio:", client_simple_widget);
-    client_title_label->setStyleSheet("font-weight: bold;");
-
-    host_input_ = new QLineEdit(client_simple_widget);
+    client_tab_layout->addWidget(new QLabel("Transmitter IP:", client_tab));
+    host_input_ = new QLineEdit(client_tab);
     host_input_->setPlaceholderText("Transmitter IP (e.g. 192.168.1.50)");
     host_input_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    client_tab_layout->addWidget(host_input_);
 
-    connect_button_ = new QPushButton("Connect", client_simple_widget);
-    connect_button_->setObjectName("startShareButton");
-    connect_button_->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
-    connect_button_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    connect(connect_button_, &QPushButton::clicked, this, [this] {
-        const auto status = controller_.status_snapshot();
-        if (status.receiver_listening || status.receiver_connecting) {
-            stop_listening();
-        } else {
-            start_listening();
-        }
-    });
+    playback_combo_ = new QComboBox(client_tab);
 
-    const int title_width = qMax(server_title_label->sizeHint().width(), client_title_label->sizeHint().width());
-    server_title_label->setFixedWidth(title_width);
-    client_title_label->setFixedWidth(title_width);
-
-    connect_button_->setText("Disconnect");
-    const int action_width = 2 * qMax(start_share_button_->sizeHint().width(), connect_button_->sizeHint().width());
-    connect_button_->setText("Connect");
-    start_share_button_->setFixedWidth(action_width);
-    connect_button_->setFixedWidth(action_width);
-
-    client_simple_layout->addWidget(client_title_label);
-    client_simple_layout->addWidget(connect_button_);
-    client_simple_layout->addWidget(host_input_);
-    client_simple_layout->setStretch(2, 1);
-    listen_layout->addWidget(client_simple_widget);
-
-    // Right part (Advanced panel)
-    client_advanced_widget_ = new QWidget(receiver_panel_);
-    auto* client_adv_layout = new QHBoxLayout(client_advanced_widget_);
-    client_adv_layout->setContentsMargins(0, 0, 0, 0);
-    client_adv_layout->setSpacing(10);
-
-    playback_combo_ = new QComboBox(client_advanced_widget_);
-
-    listen_mode_label_ = new QLabel("-", client_advanced_widget_);
+    listen_mode_label_ = new QLabel("-", client_tab);
     listen_mode_label_->setObjectName("modeValue");
 
     listen_form_ = new QFormLayout();
     listen_form_->setSpacing(6);
     listen_form_->addRow("Audio Speaker:", playback_combo_);
     listen_form_->addRow("Stream Mode:", listen_mode_label_);
+    client_tab_layout->addLayout(listen_form_);
+    client_tab_layout->addStretch(1);
+    tabs_->addTab(client_tab, "Client");
 
-    client_adv_layout->addLayout(listen_form_);
-    listen_layout->addWidget(client_advanced_widget_);
-    listen_layout->setStretchFactor(client_simple_widget, 3);
-    listen_layout->setStretchFactor(client_advanced_widget_, 2);
-    root->addWidget(receiver_panel_);
+    // --- Tab 3: Extra settings — one scrollable page, three card groups ---
+    auto* extra_scroll = new QScrollArea(tabs_);
+    extra_scroll->setObjectName("extraScrollArea");
+    extra_scroll->viewport()->setObjectName("extraScrollViewport");
+    extra_scroll->setWidgetResizable(true);
+    auto* extra_content = new QWidget(extra_scroll);
+    extra_content->setObjectName("extraContent");
+    auto* extra_layout = new QVBoxLayout(extra_content);
+    extra_layout->setContentsMargins(16, 16, 16, 16);
+    extra_layout->setSpacing(16);
 
-    // --- LINE 4: Tabs Widget ---
-    tabs_ = new QTabWidget(central);
-    tabs_->setObjectName("mainTabs");
+    // General group
+    auto* general_box = new QGroupBox("General", extra_content);
+    auto* general_layout = new QVBoxLayout(general_box);
+    general_layout->setSpacing(12);
+    general_layout->setContentsMargins(14, 18, 14, 14);
 
-    // Tab 1: Network & History
-    auto* dev_tab = new QWidget(tabs_);
-    auto* dev_layout = new QHBoxLayout(dev_tab);
-    dev_layout->setSpacing(12);
-    dev_layout->setContentsMargins(10, 10, 10, 10);
+    // App info card
+    auto* info_form = new QFormLayout();
+    info_form->setSpacing(8);
+    info_form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    info_form->addRow("Application:", new QLabel("ShareAudioPC", general_box));
+    info_form->addRow("Version:", new QLabel(SHAREAUDIO_VERSION, general_box));
+    info_form->addRow("Default port:", new QLabel(QString::number(Defaults::tcp_port), general_box));
+    general_layout->addLayout(info_form);
 
-    auto* net_card = new QGroupBox("Network Status", dev_tab);
-    auto* net_layout = new QVBoxLayout(net_card);
-    local_ips_list_ = new QListWidget(net_card);
-    recent_devices_list_ = new QListWidget(net_card);
-    connect(recent_devices_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
-        if (item) {
-            host_input_->setText(item->text());
-        }
-    });
+    // Network card
+    general_layout->addWidget(new QLabel("Your Local IP Addresses:", general_box));
+    local_ips_list_ = new QListWidget(general_box);
+    local_ips_list_->setMinimumHeight(100);
+    local_ips_list_->setMaximumHeight(120);
+    general_layout->addWidget(local_ips_list_);
 
     auto* ip_buttons = new QHBoxLayout();
-    auto* refresh_ips_button = new QPushButton("Refresh", net_card);
-    auto* copy_ip_button = new QPushButton("Copy Selected IP", net_card);
-    connect(refresh_ips_button, &QPushButton::clicked, this, [this] {
-        refresh_ips();
-    });
-    connect(copy_ip_button, &QPushButton::clicked, this, [this] {
-        copy_selected_ip();
-    });
+    ip_buttons->setSpacing(8);
+    auto* refresh_ips_button = new QPushButton("Refresh IPs", general_box);
+    auto* copy_ip_button = new QPushButton("Copy Selected IP", general_box);
+    connect(refresh_ips_button, &QPushButton::clicked, this, [this] { refresh_ips(); });
+    connect(copy_ip_button, &QPushButton::clicked, this, [this] { copy_selected_ip(); });
     ip_buttons->addWidget(refresh_ips_button);
     ip_buttons->addWidget(copy_ip_button);
+    ip_buttons->addStretch(1);
+    general_layout->addLayout(ip_buttons);
 
-    net_layout->addWidget(new QLabel("Your Local IP Addresses:", net_card));
-    net_layout->addWidget(local_ips_list_);
-    net_layout->addLayout(ip_buttons);
-    net_layout->addWidget(new QLabel("Recent Hosts (Double-click to set):", net_card));
-    net_layout->addWidget(recent_devices_list_);
-    dev_layout->addWidget(net_card);
+    auto* refresh_devices_button = new QPushButton("Refresh Devices List", general_box);
+    connect(refresh_devices_button, &QPushButton::clicked, this, [this] { refresh_devices(); });
+    general_layout->addWidget(refresh_devices_button);
 
-    // Tab 2: Hardware Audio Devices
-    auto* devices_box = new QGroupBox("Hardware Audio Devices", dev_tab);
-    auto* devices_layout = new QVBoxLayout(devices_box);
-    capture_devices_list_ = new QListWidget(devices_box);
-    playback_devices_list_ = new QListWidget(devices_box);
-    auto* refresh_devices_button = new QPushButton("Refresh Devices List", devices_box);
-    connect(refresh_devices_button, &QPushButton::clicked, this, [this] {
-        refresh_devices();
-    });
-    devices_layout->addWidget(new QLabel("Available Input/Capture Sources:", devices_box));
-    devices_layout->addWidget(capture_devices_list_);
-    devices_layout->addWidget(new QLabel("Available Output/Playback Speakers:", devices_box));
-    devices_layout->addWidget(playback_devices_list_);
-    devices_layout->addWidget(refresh_devices_button);
-    dev_layout->addWidget(devices_box);
-
-    tabs_->addTab(dev_tab, "Network & Hardware");
-
-    // Tab 3: Diagnostics & Help
-    auto* diag_tab = new QWidget(tabs_);
-    auto* diag_layout = new QVBoxLayout(diag_tab);
-    diag_layout->setSpacing(10);
-    diag_layout->setContentsMargins(10, 10, 10, 10);
-
+    // Statistics card
+    general_layout->addWidget(new QLabel("Session Statistics:", general_box));
     auto* stats_row = new QHBoxLayout();
-    bytes_sent_label_ = new QLabel("0", diag_tab);
-    packets_label_ = new QLabel("0", diag_tab);
-    dropped_label_ = new QLabel("0", diag_tab);
-    bytes_received_label_ = new QLabel("0", diag_tab);
-    bytes_played_label_ = new QLabel("0", diag_tab);
-    buffer_label_ = new QLabel("0", diag_tab);
-    underruns_label_ = new QLabel("0", diag_tab);
+    stats_row->setSpacing(24);
+    bytes_sent_label_ = new QLabel("0", general_box);
+    packets_label_ = new QLabel("0", general_box);
+    dropped_label_ = new QLabel("0", general_box);
+    bytes_received_label_ = new QLabel("0", general_box);
+    bytes_played_label_ = new QLabel("0", general_box);
+    buffer_label_ = new QLabel("0", general_box);
+    underruns_label_ = new QLabel("0", general_box);
 
     auto* stat_form_l = new QFormLayout();
+    stat_form_l->setSpacing(6);
     stat_form_l->addRow("Bytes Sent:", bytes_sent_label_);
     stat_form_l->addRow("Packets Produced:", packets_label_);
     stat_form_l->addRow("Packets Dropped:", dropped_label_);
     stats_row->addLayout(stat_form_l);
 
     auto* stat_form_r = new QFormLayout();
+    stat_form_r->setSpacing(6);
     stat_form_r->addRow("Bytes Received:", bytes_received_label_);
     stat_form_r->addRow("Bytes Played:", bytes_played_label_);
     stat_form_r->addRow("Jitter Buffer Bytes:", buffer_label_);
     stat_form_r->addRow("Playback Underruns:", underruns_label_);
     stats_row->addLayout(stat_form_r);
+    stats_row->addStretch(1);
+    general_layout->addLayout(stats_row);
 
-    diag_layout->addLayout(stats_row);
-
-    log_view_ = new QPlainTextEdit(diag_tab);
+    // Log & Diagnostics card
+    general_layout->addWidget(new QLabel("System Event Log:", general_box));
+    log_view_ = new QPlainTextEdit(general_box);
     log_view_->setReadOnly(true);
-    diag_layout->addWidget(new QLabel("System Event Log:", diag_tab));
-    diag_layout->addWidget(log_view_);
+    log_view_->setMinimumHeight(140);
+    general_layout->addWidget(log_view_);
 
     auto* diag_buttons = new QHBoxLayout();
-    auto* copy_diag_button = new QPushButton("Copy Diagnostics to Clipboard", diag_tab);
-    auto* help_button = new QPushButton("Help Guide", diag_tab);
-    connect(copy_diag_button, &QPushButton::clicked, this, [this] {
-        copy_diagnostics();
-    });
-    connect(help_button, &QPushButton::clicked, this, [this] {
-        show_help();
-    });
+    diag_buttons->setSpacing(8);
+    auto* copy_diag_button = new QPushButton("Copy Diagnostics", general_box);
+    auto* help_button = new QPushButton("Help Guide", general_box);
+    help_button->setObjectName("helpCardButton");
+    connect(copy_diag_button, &QPushButton::clicked, this, [this] { copy_diagnostics(); });
+    connect(help_button, &QPushButton::clicked, this, [this] { show_help(); });
     diag_buttons->addWidget(copy_diag_button);
     diag_buttons->addWidget(help_button);
-    diag_layout->addLayout(diag_buttons);
+    diag_buttons->addStretch(1);
+    general_layout->addLayout(diag_buttons);
 
-    tabs_->addTab(diag_tab, "Diagnostics & Help");
+    extra_layout->addWidget(general_box);
 
-    auto* general_tab = new QWidget(tabs_);
-    auto* general_layout = new QFormLayout(general_tab);
-    general_layout->addRow("Application:", new QLabel("ShareAudioPC", general_tab));
-    general_layout->addRow("Version:", new QLabel(SHAREAUDIO_VERSION, general_tab));
-    general_layout->addRow("Default port:", new QLabel(QString::number(Defaults::tcp_port), general_tab));
-    tabs_->addTab(general_tab, "General");
+    // Client group
+    auto* client_box = new QGroupBox("Client", extra_content);
+    auto* client_box_layout = new QVBoxLayout(client_box);
+    client_box_layout->setSpacing(12);
+    client_box_layout->setContentsMargins(14, 18, 14, 14);
 
-    root->addWidget(tabs_, 1);
+    client_box_layout->addWidget(new QLabel("Recent Hosts (Double-click to set):", client_box));
+    recent_devices_list_ = new QListWidget(client_box);
+    recent_devices_list_->setMinimumHeight(100);
+    recent_devices_list_->setMaximumHeight(140);
+    connect(recent_devices_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (item) { host_input_->setText(item->text()); }
+    });
+    client_box_layout->addWidget(recent_devices_list_);
 
-    simple_spacer_ = new QWidget(central);
-    simple_spacer_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
-    root->addWidget(simple_spacer_, 1);
+    client_box_layout->addWidget(new QLabel("Available Output/Playback Speakers:", client_box));
+    playback_devices_list_ = new QListWidget(client_box);
+    playback_devices_list_->setMinimumHeight(100);
+    playback_devices_list_->setMaximumHeight(140);
+    client_box_layout->addWidget(playback_devices_list_);
+    extra_layout->addWidget(client_box);
+
+    // Server group
+    auto* server_box = new QGroupBox("Server", extra_content);
+    auto* server_box_layout = new QVBoxLayout(server_box);
+    server_box_layout->setSpacing(12);
+    server_box_layout->setContentsMargins(14, 18, 14, 14);
+
+    server_box_layout->addWidget(new QLabel("Available Input/Capture Sources:", server_box));
+    capture_devices_list_ = new QListWidget(server_box);
+    capture_devices_list_->setMinimumHeight(100);
+    capture_devices_list_->setMaximumHeight(140);
+    server_box_layout->addWidget(capture_devices_list_);
+    extra_layout->addWidget(server_box);
+
+    extra_layout->addStretch(1);
+    extra_scroll->setWidget(extra_content);
+    tabs_->addTab(extra_scroll, "Extra");
 
     auto* footer_widget = new QWidget(central);
     footer_widget->setObjectName("footerBar");
@@ -627,9 +640,8 @@ void MainWindow::build_ui()
     });
     footer_layout->addWidget(theme_button_);
 
-    footer_layout->addWidget(toggle_mode_button_);
-
     help_footer_button_ = new QPushButton("Help", footer_widget);
+    help_footer_button_->setObjectName("helpFooterButton");
     connect(help_footer_button_, &QPushButton::clicked, this, [this] {
         show_help();
     });
@@ -639,7 +651,6 @@ void MainWindow::build_ui()
     setCentralWidget(central);
 
     setup_tray();
-    update_layout_visibility();
 }
 
 void MainWindow::setup_tray()
@@ -750,38 +761,6 @@ void MainWindow::update_tray_actions()
     }
 }
 
-void MainWindow::update_layout_visibility()
-{
-    if (server_advanced_widget_) {
-        server_advanced_widget_->setVisible(advanced_mode_);
-    }
-    if (client_advanced_widget_) {
-        client_advanced_widget_->setVisible(advanced_mode_);
-    }
-    if (tabs_) {
-        tabs_->setVisible(advanced_mode_);
-    }
-    if (simple_spacer_) {
-        simple_spacer_->setVisible(!advanced_mode_);
-    }
-
-    if (advanced_mode_) {
-        setWindowTitle("ShareAudioPC - Advanced Mode");
-        setMinimumSize(1000, 640);
-        resize(1100, 760);
-        if (toggle_mode_button_) {
-            toggle_mode_button_->setText("Hide Advanced Options");
-        }
-    } else {
-        setWindowTitle("ShareAudioPC");
-        setMinimumSize(800, 340);
-        resize(830, 350);
-        if (toggle_mode_button_) {
-            toggle_mode_button_->setText("Show Advanced Options");
-        }
-    }
-}
-
 void MainWindow::refresh_all()
 {
     refresh_ips();
@@ -817,14 +796,10 @@ void MainWindow::refresh_status()
     } else if (!status.last_error.empty()) {
         state_tone = "error";
     }
-    const QString receiver_state = status.receiver_connecting ? "connecting"
-        : (status.receiver_listening ? "active" : "idle");
     const bool has_error = !status.last_error.empty();
 
     update_visual_property(status_panel_, "stateTone", state_tone);
     update_visual_property(state_label_, "tone", state_tone);
-    update_visual_property(sharing_panel_, "active", sharing);
-    update_visual_property(receiver_panel_, "state", receiver_state);
     update_visual_property(error_label_, "hasError", has_error);
     error_label_->setVisible(has_error);
 

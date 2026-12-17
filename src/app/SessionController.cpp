@@ -5,14 +5,27 @@
 #include "platform/LocalIp.h"
 #include "platform/SystemVolume.h"
 #include "protocol/Protocol.h"
+#include "protocol/HttpChunkSize.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <stdexcept>
 
 namespace shareaudio {
 namespace {
 
 constexpr std::size_t max_log_events = 100;
+
+// Sleep in short slices so a stop request returns promptly, and cap the backoff
+// so a dropped connection recovers quickly without busy-spinning.
+void wait_with_stop(const std::atomic_bool& stop_requested, int delay_ms)
+{
+    constexpr int slice_ms = 25;
+    for (int waited = 0; waited < delay_ms && !stop_requested.load(std::memory_order_relaxed); waited += slice_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(slice_ms, delay_ms - waited)));
+    }
+}
 
 bool audio_mode_supported(AudioMode mode)
 {
@@ -110,6 +123,9 @@ Result<void> SessionController::start_sharing(AudioMode mode, std::string captur
     const VolumeMode effective_volume_mode = volume_mode == VolumeMode::System && system_volume_supported()
         ? VolumeMode::System
         : VolumeMode::Full;
+    // Queue cap only bounds worst-case backlog when a sink stalls (steady state is
+    // near-empty); 256 packets ~ 2.7 s max, large enough to absorb bursts without
+    // adding steady-state delay.
     auto transmitter = std::make_unique<PcmTransmitterPipeline>(mode, 256, effective_volume_mode);
     auto* transmitter_ptr = transmitter.get();
     auto* server_ptr = server.get();
@@ -164,43 +180,57 @@ Result<void> SessionController::start_sharing(AudioMode mode, std::string captur
 
 Result<void> SessionController::stop_sharing()
 {
+    std::unique_ptr<IAudioCapture> capture;
+    std::unique_ptr<PcmBroadcastServer> server;
+    std::unique_ptr<PcmTransmitterPipeline> transmitter;
+    AudioMode selected_mode = AudioMode::Balanced;
+    VolumeMode volume_mode = VolumeMode::Full;
+    std::uint16_t port = Defaults::tcp_port;
     {
         std::scoped_lock lock(mutex_);
         if (!sharing_active_ && !capture_ && !server_ && !transmitter_worker_.joinable() && !volume_monitor_worker_.joinable()) {
             return Result<void>::success();
         }
         sharing_active_ = false;
+        // Move the pipeline out under the lock so status_snapshot() never sees a
+        // half-torn-down unique_ptr; operate on the locals without the lock.
+        capture = std::move(capture_);
+        server = std::move(server_);
+        transmitter = std::move(transmitter_);
+        selected_mode = config_.transmitter.mode;
+        volume_mode = config_.transmitter.volume_mode;
+        port = config_.transmitter.network.port;
         add_log_locked("Stopping sharing session.");
     }
 
     transmitter_running_ = false;
     stop_volume_monitor();
-    if (capture_) {
-        capture_->stop();
+    if (capture) {
+        capture->stop();
     }
     if (transmitter_worker_.joinable()) {
         transmitter_worker_.join();
     }
-    if (server_) {
-        server_->stop();
+    if (server) {
+        server->stop();
     }
 
     SessionStatus completed;
     completed.mode = SessionMode::Idle;
     completed.sharing_active = false;
-    completed.selected_mode = config_.transmitter.mode;
-    completed.volume_mode = config_.transmitter.volume_mode;
+    completed.selected_mode = selected_mode;
+    completed.volume_mode = volume_mode;
     completed.system_volume_gain = system_volume_gain_.load(std::memory_order_relaxed);
     completed.system_volume_tracking = system_volume_tracking_.load(std::memory_order_relaxed);
-    completed.port = config_.transmitter.network.port;
-    if (server_) {
-        const auto server_stats = server_->stats();
+    completed.port = port;
+    if (server) {
+        const auto server_stats = server->stats();
         completed.connected_clients = server_stats.connected_clients;
         completed.bytes_sent = server_stats.bytes_sent;
         completed.dropped_packets = server_stats.dropped_clients;
     }
-    if (transmitter_) {
-        const auto transmitter_stats = transmitter_->stats();
+    if (transmitter) {
+        const auto transmitter_stats = transmitter->stats();
         completed.packets_produced = transmitter_stats.packets_produced;
         completed.dropped_packets += transmitter_stats.dropped_packets;
     }
@@ -220,9 +250,6 @@ Result<void> SessionController::stop_sharing()
             last_completed_status_.mode = SessionMode::Idle;
             last_completed_status_.sharing_active = false;
         }
-        capture_.reset();
-        server_.reset();
-        transmitter_.reset();
         add_log_locked("Sharing session stopped.");
     }
     state_changed_.notify_all();
@@ -380,6 +407,14 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
 
     listener_stop_requested_ = false;
     listener_worker_ = std::thread([this, host = std::move(host), playback_device_id = std::move(playback_device_id)] {
+        int retry_attempt = 0;
+        // Short exponential backoff (50..1000 ms) so a dropped connection recovers
+        // fast instead of always waiting ~1.5 s per attempt.
+        auto wait_for_retry = [&retry_attempt, this] {
+            const int delay_ms = std::min(1000, 50 << std::min(retry_attempt, 5));
+            ++retry_attempt;
+            wait_with_stop(listener_stop_requested_, delay_ms);
+        };
         while (!listener_stop_requested_) {
             {
                 std::scoped_lock lock(mutex_);
@@ -391,9 +426,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
             auto connected = TcpSocket::connect_to(host, config_.receiver.port);
             if (!connected.ok()) {
                 set_error("Connection failed: " + connected.error().message + ". Retrying...");
-                for (int i = 0; i < 30 && !listener_stop_requested_; ++i) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
+                wait_for_retry();
                 continue;
             }
 
@@ -453,7 +486,10 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                                 }
                             }
 
-                            std::uint32_t chunk_size = 2048;
+                            // chunkSize comes from an untrusted peer: accept only the known
+                            // packet sizes, otherwise fall back to a safe default, and never
+                            // let stoul throw inside the listener thread.
+                            std::uint32_t chunk_size = Defaults::balanced_packet_bytes;
                             auto chunk_idx = body.find("\"chunkSize\"");
                             if (chunk_idx != std::string::npos) {
                                 auto colon_idx = body.find(":", chunk_idx);
@@ -461,15 +497,13 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                                     std::string val_str;
                                     for (std::size_t i = colon_idx + 1; i < body.size(); ++i) {
                                         char c = body[i];
-                                        if (std::isdigit(c)) {
+                                        if (std::isdigit(static_cast<unsigned char>(c))) {
                                             val_str.push_back(c);
-                                        } else if (!val_str.empty() && (std::isspace(c) || c == ',' || c == '}')) {
+                                        } else if (!val_str.empty() && (std::isspace(static_cast<unsigned char>(c)) || c == ',' || c == '}')) {
                                             break;
                                         }
                                     }
-                                    if (!val_str.empty()) {
-                                        chunk_size = static_cast<std::uint32_t>(std::stoul(val_str));
-                                    }
+                                    chunk_size = http_pcm_chunk_size(val_str);
                                 }
                             }
 
@@ -492,9 +526,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
             if (!is_native && !http_parse_success) {
                 set_error("Failed to parse stream metadata (SAL1 or HTTP /info). Retrying...");
                 socket->close();
-                for (int i = 0; i < 30 && !listener_stop_requested_; ++i) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
+                wait_for_retry();
                 continue;
             }
 
@@ -502,9 +534,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 auto stream_conn = TcpSocket::connect_to(host, config_.receiver.port);
                 if (!stream_conn.ok()) {
                     set_error("HTTP stream connection failed: " + stream_conn.error().message + ". Retrying...");
-                    for (int i = 0; i < 30 && !listener_stop_requested_; ++i) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    }
+                    wait_for_retry();
                     continue;
                 }
                 socket = std::make_shared<TcpSocket>(std::move(stream_conn.value()));
@@ -518,9 +548,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 if (!sent.ok()) {
                     set_error("HTTP GET /stream request failed: " + sent.error().message + ". Retrying...");
                     socket->close();
-                    for (int i = 0; i < 30 && !listener_stop_requested_; ++i) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    }
+                    wait_for_retry();
                     continue;
                 }
 
@@ -541,9 +569,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 if (!found_sep) {
                     set_error("HTTP stream response headers malformed. Retrying...");
                     socket->close();
-                    for (int i = 0; i < 30 && !listener_stop_requested_; ++i) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    }
+                    wait_for_retry();
                     continue;
                 }
             }
@@ -562,6 +588,8 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 break; // Fatal error: do not retry
             }
 
+            // Jitter capacity = 8 packets (~85 ms Balanced, ~4 Opus frames): enough to
+            // hide network jitter without adding avoidable playback latency.
             auto receiver = std::make_unique<PcmReceiverPipeline>(*playback, header.packet_size * 8, header.mode);
             auto start_playback = receiver->start();
             if (!start_playback.ok()) {
@@ -585,6 +613,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 recent_.add(host);
             }
             state_changed_.notify_all();
+            retry_attempt = 0;
 
             const auto packet_size = static_cast<std::size_t>(header.packet_size);
             bool connection_lost = false;

@@ -11,6 +11,8 @@ namespace shareaudio {
 
 class GeneratedToneCapture final : public IAudioCapture {
 public:
+    ~GeneratedToneCapture() override { stop(); }
+
     Result<void> initialize(const AudioFormat& format, std::string device_id) override;
     Result<void> start(PcmCallback callback) override;
     void stop() override;

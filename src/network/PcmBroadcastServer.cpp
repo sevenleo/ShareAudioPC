@@ -11,6 +11,8 @@
 namespace shareaudio {
 namespace {
 
+// Per-client backlog cap. Keeps a slow/stalled client from building latency:
+// a client that cannot drain its queue is dropped instead of delaying the stream.
 constexpr std::size_t max_stream_client_queue = 8;
 
 std::span<const std::uint8_t> bytes_view(const std::string& value)
@@ -58,7 +60,9 @@ struct PcmBroadcastServer::StreamClient {
 
     bool active() const
     {
-        return running && socket && socket->valid();
+        // Liveness is the atomic flag only: socket is set once at construction and
+        // never reassigned, so reading or calling into it here would race with close().
+        return running.load(std::memory_order_acquire);
     }
 
     bool enqueue(std::span<const std::uint8_t> packet)
