@@ -1,6 +1,6 @@
 # ShareAudioPC GUI Design
 
-The workspace uses five tabs: Home, Server, Client, Settings, and Logs. Home includes synchronized transmitter IP and session actions; Settings contains network and device information; Logs contains metrics and diagnostics. Server and Client use centered controls.
+The workspace uses six tabs: Home, Server, Client, Settings, Profiles, and Logs. Home includes synchronized transmitter IP and session actions; Settings contains network and device information; Profiles manages portable startup configuration; Logs contains metrics and diagnostics. Server and Client use centered controls.
 
 Create a modern, elegant, desktop-first concept design for **ShareAudioPC**, a native Windows/Linux LAN audio sharing application. This is an operational tool, not a marketing website. The first viewport must be the usable application workspace.
 
@@ -156,8 +156,8 @@ Design the following as one coherent desktop application:
 - Windows-only **Follow system volume** applies the selected output endpoint master volume to audio sent by Sharing. It is a runtime option and must be easy to notice without becoming the primary action.
 - Windows-only **Mute local audio** mutes the captured output endpoint while remote transmission continues. It remains available during Sharing and must be presented as an endpoint-wide privacy control, not as echo prevention. It is mutually exclusive with **Follow system volume**; selecting either control clears the other.
 - On Linux, this system-volume option is unavailable.
-- Tray mode is runtime-only. It does not edit the portable configuration file.
-- The app supports portable startup configuration and may automatically start Sharing, Receiver, or both. The configuration editor itself is not currently part of the product and must not be invented as a required screen.
+- Tray mode changes apply at runtime. The Profiles tab can save them into the portable configuration.
+- The app supports portable startup configuration and may automatically start Sharing, Receiver, or both. Profiles can save, import, and export this configuration.
 - Do not introduce account systems, cloud sync, playlists, recording, chat, user profiles, payments, social features, or relay-server controls.
 
 ## Visual And Interaction Direction

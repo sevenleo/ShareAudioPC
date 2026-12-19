@@ -1,6 +1,6 @@
 # ShareAudioLite Startup Configuration Template
-# Rename this file to 'shareaudio.cfg' and place it in the same directory
-# as the executable (shareaudio_cli.exe or shareaudio_gui.exe) to use it.
+# Use the desktop Profiles tab to save the current app settings to
+# 'shareaudio.cfg', or place this file beside an executable for manual setup.
 
 # AUTOSTART (true | false)
 # The master switch. If false or commented out, the configuration file

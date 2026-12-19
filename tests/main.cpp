@@ -1772,6 +1772,7 @@ void test_startup_config()
         expect(!result.value().mute_local_audio, "missing cfg defaults local audio mute to false");
         expect(result.value().mode.empty(), "missing cfg has empty mode");
         expect(!result.value().has_volume_mode(), "missing cfg has no VolumeMode override");
+        expect(!result.value().has_properties, "missing cfg has no properties");
     }
 
     // Test 2: Full config file
@@ -1915,6 +1916,7 @@ void test_startup_config()
         expect(!result.value().startintray, "false bool cfg startintray is false");
         expect(!result.value().is_dark_theme(), "invalid theme falls back to light");
         expect(!result.value().mute_local_audio, "invalid local audio mute falls back to false");
+        expect(result.value().has_invalid_values, "invalid boolean values are flagged for profile import");
         fs::remove(cfg_path);
     }
     // Test 8: Unknown keys are silently ignored
@@ -1947,6 +1949,42 @@ void test_startup_config()
         expect(result.value().autostart, "both cfg autostart is true");
         expect(result.value().is_both(), "both cfg mode parses as both");
         expect(result.value().server_ip == "192.168.1.100", "both cfg server_ip matches");
+        fs::remove(cfg_path);
+    }
+
+    // Test 10: A saved profile preserves every supported startup property
+    {
+        shareaudio::StartupConfig profile;
+        profile.autostart = true;
+        profile.traymode = true;
+        profile.startintray = true;
+        profile.mute_local_audio = true;
+        profile.theme = "dark";
+        profile.mode = "both";
+        profile.audio_mode = "efficient";
+        profile.volume_mode = "system";
+        profile.device_id = "capture-device";
+        profile.playback_device_id = "playback-device";
+        profile.server_ip = "audio.example.local";
+
+        const auto cfg_path = tmp_dir / "serialized-profile.cfg";
+        std::ofstream out(cfg_path);
+        out << shareaudio::serialize_startup_config(profile);
+        out.close();
+
+        const auto result = shareaudio::load_startup_config(cfg_path);
+        expect(result.ok(), "serialized profile loads successfully");
+        expect(result.value().has_properties, "serialized profile contains recognized properties");
+        expect(result.value().autostart, "serialized profile preserves autostart");
+        expect(result.value().traymode && result.value().startintray, "serialized profile preserves tray settings");
+        expect(result.value().mute_local_audio, "serialized profile preserves local mute");
+        expect(result.value().theme == "dark", "serialized profile preserves theme");
+        expect(result.value().mode == "both", "serialized profile preserves startup mode");
+        expect(result.value().audio_mode == "efficient", "serialized profile preserves audio mode");
+        expect(result.value().volume_mode == "system", "serialized profile preserves volume mode");
+        expect(result.value().device_id == "capture-device", "serialized profile preserves capture device");
+        expect(result.value().playback_device_id == "playback-device", "serialized profile preserves playback device");
+        expect(result.value().server_ip == "audio.example.local", "serialized profile preserves server host");
         fs::remove(cfg_path);
     }
 

@@ -66,6 +66,10 @@ private:
     void show_help();
     void show_error(const QString& message);
     void apply_startup_config();
+    void save_profile();
+    void import_profile();
+    void export_profile();
+    void write_profile(const QString& path);
     QString diagnostics_text() const;
 
     SessionController controller_;
@@ -104,6 +108,9 @@ private:
     QCheckBox* tray_mode_checkbox_ {};
     QCheckBox* follow_system_volume_checkbox_ {};
     QCheckBox* mute_local_audio_checkbox_ {};
+    QCheckBox* profile_autostart_checkbox_ {};
+    QCheckBox* profile_start_in_tray_checkbox_ {};
+    QComboBox* profile_startup_mode_combo_ {};
 
     QPushButton* start_share_button_ {};
     QPushButton* connect_button_ {};

@@ -37,10 +37,16 @@ std::string to_lower(std::string s)
     return s;
 }
 
-bool parse_bool(std::string value)
+std::optional<bool> parse_bool(std::string value)
 {
     value = to_lower(trim(value));
-    return value == "true" || value == "1" || value == "yes" || value == "on";
+    if (value == "true" || value == "1" || value == "yes" || value == "on") {
+        return true;
+    }
+    if (value == "false" || value == "0" || value == "no" || value == "off") {
+        return false;
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -94,14 +100,36 @@ Result<StartupConfig> load_startup_config(const std::filesystem::path& cfg_path)
         auto key = to_lower(trim(line.substr(0, eq_pos)));
         auto value = trim(line.substr(eq_pos + 1));
 
+        if (key == "autostart" || key == "traymode" || key == "startintray" || key == "mute_local_audio"
+            || key == "theme" || key == "mode" || key == "audio_mode" || key == "volume_mode"
+            || key == "device_id" || key == "playback_device_id" || key == "server_ip") {
+            config.has_properties = true;
+        }
+
         if (key == "autostart") {
-            config.autostart = parse_bool(value);
+            if (auto parsed = parse_bool(value)) {
+                config.autostart = *parsed;
+            } else {
+                config.has_invalid_values = true;
+            }
         } else if (key == "traymode") {
-            config.traymode = parse_bool(value);
+            if (auto parsed = parse_bool(value)) {
+                config.traymode = *parsed;
+            } else {
+                config.has_invalid_values = true;
+            }
         } else if (key == "startintray") {
-            config.startintray = parse_bool(value);
+            if (auto parsed = parse_bool(value)) {
+                config.startintray = *parsed;
+            } else {
+                config.has_invalid_values = true;
+            }
         } else if (key == "mute_local_audio") {
-            config.mute_local_audio = parse_bool(value);
+            if (auto parsed = parse_bool(value)) {
+                config.mute_local_audio = *parsed;
+            } else {
+                config.has_invalid_values = true;
+            }
         } else if (key == "theme") {
             config.theme = to_lower(value);
         } else if (key == "mode") {
@@ -121,6 +149,23 @@ Result<StartupConfig> load_startup_config(const std::filesystem::path& cfg_path)
     }
 
     return Result<StartupConfig>::success(config);
+}
+
+std::string serialize_startup_config(const StartupConfig& config)
+{
+    std::ostringstream output;
+    output << "AUTOSTART=" << (config.autostart ? "true" : "false") << '\n';
+    output << "TRAYMODE=" << (config.traymode ? "true" : "false") << '\n';
+    output << "STARTINTRAY=" << (config.startintray ? "true" : "false") << '\n';
+    output << "THEME=" << config.theme << '\n';
+    output << "MODE=" << config.mode << '\n';
+    output << "AUDIO_MODE=" << config.audio_mode << '\n';
+    output << "VOLUME_MODE=" << config.volume_mode << '\n';
+    output << "MUTE_LOCAL_AUDIO=" << (config.mute_local_audio ? "true" : "false") << '\n';
+    output << "DEVICE_ID=" << config.device_id << '\n';
+    output << "PLAYBACK_DEVICE_ID=" << config.playback_device_id << '\n';
+    output << "SERVER_IP=" << config.server_ip << '\n';
+    return output.str();
 }
 
 std::filesystem::path executable_directory()

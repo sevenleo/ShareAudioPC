@@ -14,6 +14,11 @@ The format follows a simple staged log.
 
 ## [Unreleased]
 
+-c Add desktop profile management
+- Added desktop profile saving, import, and export for the portable startup configuration.
+- Added startup session and tray options to the Profiles tab.
+- Updated the application version to 1.8.0.
+
 -c Refresh current desktop documentation
 - Synchronized the protocol, GUI, test coverage, and build references with current implementation.
 - Documented the PowerShell build driver and updated the pending manual validation checklist.

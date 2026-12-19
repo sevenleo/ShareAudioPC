@@ -57,10 +57,11 @@ This checklist contains only remaining project work. Completed implementation hi
 - [ ] Verify GUI default playback device selection on a clean Windows profile.
 - [ ] Verify CLI `shareaudio.cfg` zero-argument server autostart in a release folder.
 - [ ] Verify CLI `shareaudio.cfg` zero-argument client autostart in a release folder.
-- [ ] Verify the five-tab workspace at its `1100x760` target and `1000x640` minimum, maximized, and on `1366x768` and `1920x1080` displays in both themes.
+- [ ] Verify the six-tab workspace, including Profiles, at its `1100x760` target and `1000x640` minimum, maximized, and on `1366x768` and `1920x1080` displays in both themes.
 - [ ] Verify Home contains exactly the independent Server and Client Start/Stop/Connect/Disconnect controls, while the global status strip and footer remain visible on every tab.
 - [ ] Verify Server and Client configuration tabs preserve independent session controls and Settings contains General, Network, and Devices groups.
 - [ ] Verify Logs displays live statistics, event log, and diagnostics actions; verify Server Share copies the correct URL and renders a readable QR Code.
+- [ ] Verify Profiles saves the current settings, imports a valid profile without starting sessions, rejects invalid values, and exports a separate `.cfg` file.
 - [ ] Verify `State`, `Local IP`, `Port`, `Receiver`, and `Msg` values remain immediately beside their captions at normal and maximized widths.
 - [ ] Verify `AudioMode`, `Audio Device`, and `Audio Speaker` each have exactly one visible label with no overlap in light and dark themes.
 - [ ] Verify `Start` and `Connect` begin at the same horizontal coordinate, have the same enlarged width, show the green Play icon/state, and never truncate.

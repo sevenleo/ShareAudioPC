@@ -10,6 +10,8 @@
 namespace shareaudio {
 
 struct StartupConfig {
+    bool has_properties { false };
+    bool has_invalid_values { false };
     bool autostart { false };
     bool traymode { false };
     bool startintray { false };
@@ -37,6 +39,9 @@ struct StartupConfig {
     [[nodiscard]] std::optional<AudioMode> parsed_audio_mode() const;
     [[nodiscard]] std::optional<VolumeMode> parsed_volume_mode() const;
 };
+
+/// Serialize startup configuration using the portable KEY=VALUE format.
+std::string serialize_startup_config(const StartupConfig& config);
 
 /// Load startup configuration from a KEY=VALUE text file.
 /// Returns a default (empty) StartupConfig if the file does not exist.

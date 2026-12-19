@@ -51,8 +51,8 @@ Current implementation:
 - Persistence: recent devices and config JSON helpers.
 - Portable startup config: `shareaudio.cfg` next to executable.
 - Single-instance behavior: PID lock file handling.
-- GUI: Qt Widgets, five-tab layout, system tray support, embedded icon/resources, default device pre-selection.
-- GUI visual system: Qt dashboard with Home, Server, Client, Settings, and Logs tabs, persistent footer, and matching light/dark palettes.
+- GUI: Qt Widgets, six-tab layout, system tray support, embedded icon/resources, default device pre-selection.
+- GUI visual system: Qt dashboard with Home, Server, Client, Settings, Profiles, and Logs tabs, persistent footer, and matching light/dark palettes.
 - Server sharing: choose a local IP and copy its HTTP address or show a locally generated QR Code while sharing is active.
 - QR generation: vendored Project Nayuki QR-Code-generator v1.8.0 (MIT), rendered by Qt without runtime internet access or an additional DLL.
 
@@ -118,7 +118,7 @@ Important source files:
 - `src/platform/LocalIp.cpp`: local IP enumeration and self-connection support.
 - `src/storage/RecentDevices.cpp`: recent device/IP persistence.
 - `src/ui/ConsoleUi.cpp`: CLI commands and help text.
-- `src/gui/MainWindow.cpp`: Qt dashboard, five-tab workspace, config prefill, and UI actions.
+- `src/gui/MainWindow.cpp`: Qt dashboard, six-tab workspace, profile actions, config prefill, and UI actions.
 - `src/gui/Theme.cpp`: static Qt stylesheets for the light and dark palettes, including object-name-based primary Start/Stop button styling.
 
 ## Native UDP Transport
@@ -206,12 +206,13 @@ Removed legacy flags:
 
 The GUI uses the same Qt-free `SessionController` as the CLI. It is not a separate runtime implementation.
 
-The GUI is a single resizable Qt Widgets workspace with a global Connection Status strip, five tabs, and a persistent footer. It defaults to `1100x760` with a `1000x640` minimum. The tabs are:
+The GUI is a single resizable Qt Widgets workspace with a global Connection Status strip, six tabs, and a persistent footer. It defaults to `1100x760` with a `1000x640` minimum. The tabs are:
 
 - **Home:** independent Server and Client actions and a transmitter IP field synchronized with Client.
 - **Server:** centered transmitter configuration and controls.
 - **Client:** centered receiver configuration, recent-host selection, and controls.
 - **Settings:** General, Network, and Devices groups for application details, local IPs, and device lists. Recent hosts are selected in Client.
+- **Profiles:** save the current desktop configuration to `shareaudio.cfg`, import a profile for the current session, or export it to a separate `.cfg` file. Startup mode, automatic session startup, and starting in the system tray are configurable here.
 - **Logs:** live session metrics, event log, diagnostics copy, and help.
 
 The status strip and footer remain visible on every tab. Sharing and Receiver remain independent and can run simultaneously. Light and dark themes share the same layout. The Server tab provides audio mode, capture device, connected clients, system volume, Windows volume controls, and a Share action. While sharing is active, Share lets the user select a local IP and either copy its HTTP address or show a QR Code for the browser player. The Client tab provides the transmitter host, playback device, and detected stream mode. Editing the host on Home or Client immediately updates the other field.
@@ -229,6 +230,8 @@ GUI behavior:
 - The receiver autodetects stream mode from `SAL1` or HTTP metadata.
 - The GUI blocks self-connections like the CLI.
 - The GUI pre-selects and highlights default capture/playback devices on startup where available.
+- Profiles support all portable startup properties, including AudioMode, VolumeMode, device ids, receiver host, theme, tray options, and automatic start. Imports validate mode values and ask before stopping active sessions. Save Profile writes beside the executable, while Export Profile creates a separate copy.
+- An imported profile takes effect in the open GUI without starting sessions. Save Profile writes it to the default `shareaudio.cfg`; Export Profile writes it to a selected file.
 - The GUI passes selected capture/playback devices to the shared session controller.
 - The GUI embeds `logo.ico` through Windows resources.
 - The GUI embeds `logo.png` and `logo.svg` through Qt resources and CMake AUTORCC.
@@ -243,7 +246,7 @@ GUI behavior:
 
 ## Portable Startup Configuration
 
-If a file named `shareaudio.cfg` exists in the same directory as `shareaudio_cli.exe` or `shareaudio_gui.exe`, the application can use it to prefill and optionally auto-start a session.
+If a file named `shareaudio.cfg` exists in the same directory as `shareaudio_cli.exe` or `shareaudio_gui.exe`, the application can use it to prefill and optionally auto-start a session. The desktop Profiles tab can save the current app settings to this file, import a profile into the current session, or export a separate configuration file.
 
 Example:
 
@@ -321,13 +324,13 @@ Unknown keys are ignored.
 
 | Storage | Windows path | Linux path | Purpose |
 | --- | --- | --- | --- |
-| Portable startup configuration | beside the executable as `shareaudio.cfg` | beside the executable as `shareaudio.cfg` | Optional startup overrides, tray/theme behavior, device prefill, and automatic session startup. It is edited by the user and is never rewritten by the application. |
+| Portable startup configuration | beside the executable as `shareaudio.cfg` | beside the executable as `shareaudio.cfg` | Startup overrides, tray/theme behavior, device prefill, and automatic session startup. The desktop Profiles tab can save, import, and export this file. |
 | Internal application configuration | `%APPDATA%\ShareAudioLite\config.json` | `$HOME/.config/shareaudiolite/config.json` | Automatically persists audio format, selected AudioMode and VolumeMode, selected capture/playback device ids, receiver host, bind address, and port. |
 | Recent transmitter history | `%APPDATA%\ShareAudioLite\recent-devices.json` | `$HOME/.config/shareaudiolite/recent-devices.json` | Stores recent receiver hosts used by `SessionController`; the GUI displays them in `Network & Hardware`. |
 
 If the platform-specific base directory is unavailable, the internal files fall back to the system temporary directory. The historical `ShareAudioLite` directory name remains part of the storage and single-instance compatibility contract even though the GUI branding is `ShareAudioPC`.
 
-The GUI loads internal `config.json` first and then applies valid values from the portable `shareaudio.cfg`. Consequently, portable startup values take precedence for that execution. Runtime changes to AudioMode, VolumeMode, device selection, and receiver host are saved to internal JSON during normal GUI operation and shutdown. Theme, tray mode, start-hidden state, and local endpoint mute are not fields in `AppConfig`, so they are not persisted to the internal JSON; they must be supplied again through `shareaudio.cfg` or selected again at runtime.
+The GUI loads internal `config.json` first and then applies valid values from the portable `shareaudio.cfg`. Consequently, portable startup values take precedence for that execution. Runtime changes to AudioMode, VolumeMode, device selection, and receiver host are saved to internal JSON during normal GUI operation and shutdown. Theme, tray mode, start-hidden state, and local endpoint mute are not fields in `AppConfig`; the Profiles tab stores them in `shareaudio.cfg`.
 
 ## VolumeMode And Windows System Volume
 
@@ -1119,7 +1122,7 @@ Automated tests cover:
 
 - config validation and persistence;
 - VolumeMode parsing, JSON persistence, dB conversion, PCM scaling, stereo ramping, mute, and fallback state;
-- startup config parsing;
+- startup config parsing and profile serialization;
 - protocol packet framing;
 - Opus length prefix encoding/decoding;
 - `SAL1` header encoding/decoding;

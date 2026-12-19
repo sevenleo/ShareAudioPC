@@ -89,7 +89,7 @@ cmake --install build/windows-debug --config Debug
 
 The install step is the authoritative packaging operation. It places `shareaudio_cli.exe`, `shareaudio_gui.exe`, and `shareaudio.cfg.example` in the selected destination, then runs `windeployqt` for the GUI. The directory also contains the required Qt DLLs, Qt plugins, and MinGW runtime DLLs. Copy the complete directory to another Windows computer; copying only the GUI executable is insufficient.
 
-The install script excludes libopus development headers/libraries from the portable directory because Opus is linked into the application targets. Runtime configuration belongs beside the installed executables as `shareaudio.cfg`, copied and edited from the example when needed.
+The install script excludes libopus development headers/libraries from the portable directory because Opus is linked into the application targets. The desktop Profiles tab can save `shareaudio.cfg` beside the executables, import a profile for the current session, or export a separate `.cfg` copy. The template remains available for manual setup and CLI-only configuration.
 
 ## Test Isolation And Single-Instance Failures
 

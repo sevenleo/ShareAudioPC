@@ -14,6 +14,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QEvent>
+#include <QFileDialog>
 #include <QImage>
 #include <QInputDialog>
 #include <QIcon>
@@ -31,6 +32,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QShowEvent>
@@ -51,9 +53,12 @@
 #include <QVariant>
 #include <QWidget>
 
+#include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
+#include <vector>
 
 namespace shareaudio::gui {
 namespace {
@@ -198,6 +203,82 @@ void update_visual_property(QWidget* widget, const char* property, const QVarian
     widget->style()->unpolish(widget);
     widget->style()->polish(widget);
     widget->update();
+}
+
+std::filesystem::path filesystem_path(const QString& path)
+{
+#ifdef _WIN32
+    return std::filesystem::path(path.toStdWString());
+#else
+    return std::filesystem::u8path(path.toUtf8().constData());
+#endif
+}
+
+QString qstring_path(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+    return QString::fromStdWString(path.wstring());
+#else
+    return QString::fromUtf8(path.string().c_str());
+#endif
+}
+
+bool validate_profile(const StartupConfig& config, QString& error)
+{
+    if (!config.has_properties) {
+        error = "The selected file does not contain ShareAudio configuration properties.";
+        return false;
+    }
+    if (config.has_invalid_values) {
+        error = "The profile contains an invalid boolean value.";
+        return false;
+    }
+    if (!config.theme.empty() && config.theme != "light" && config.theme != "dark") {
+        error = "THEME must be light or dark.";
+        return false;
+    }
+    if (!config.mode.empty() && !config.is_server() && !config.is_client() && !config.is_both()) {
+        error = "MODE must be server, client, or both.";
+        return false;
+    }
+    if (config.has_audio_mode() && !config.parsed_audio_mode()) {
+        error = "AUDIO_MODE must be balanced, fast, or efficient.";
+        return false;
+    }
+    if (config.has_volume_mode() && !config.parsed_volume_mode()) {
+        error = "VOLUME_MODE must be full or system.";
+        return false;
+    }
+    if (config.autostart && !config.has_mode()) {
+        error = "Choose a startup mode before enabling automatic startup.";
+        return false;
+    }
+    if (config.autostart && (config.is_client() || config.is_both()) && !config.has_server_ip()) {
+        error = "SERVER_IP is required for automatic Client or Both startup.";
+        return false;
+    }
+    return true;
+}
+
+bool write_profile_file(const QString& path, const StartupConfig& config, QString& error)
+{
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        error = file.errorString();
+        return false;
+    }
+
+    const QByteArray contents = QByteArray::fromStdString(serialize_startup_config(config));
+    if (file.write(contents) != contents.size()) {
+        error = file.errorString();
+        file.cancelWriting();
+        return false;
+    }
+    if (!file.commit()) {
+        error = file.errorString();
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -771,6 +852,46 @@ void MainWindow::build_ui()
     extra_layout->addStretch(1);
     extra_scroll->setWidget(extra_content);
     tabs_->addTab(extra_scroll, ui_icon("settings"), "Settings");
+
+    auto* profiles_tab = new QWidget(tabs_);
+    profiles_tab->setObjectName("profilesTab");
+    auto* profiles_layout = new QVBoxLayout(profiles_tab);
+    profiles_layout->setContentsMargins(20, 20, 20, 20);
+    profiles_layout->setSpacing(14);
+    auto* profiles_title = new QLabel("Profiles", profiles_tab);
+    profiles_title->setObjectName("pageTitle");
+    profiles_layout->addWidget(profiles_title);
+
+    auto* startup_box = new QGroupBox("Startup", profiles_tab);
+    auto* startup_layout = new QFormLayout(startup_box);
+    profile_autostart_checkbox_ = new QCheckBox("Start sessions automatically when the app opens", startup_box);
+    profile_startup_mode_combo_ = new QComboBox(startup_box);
+    profile_startup_mode_combo_->addItem("Server", "server");
+    profile_startup_mode_combo_->addItem("Client", "client");
+    profile_startup_mode_combo_->addItem("Both", "both");
+    profile_startup_mode_combo_->addItem("Current sessions", "current");
+    profile_start_in_tray_checkbox_ = new QCheckBox("Start minimized to the system tray", startup_box);
+    startup_layout->addRow(profile_autostart_checkbox_);
+    startup_layout->addRow("Startup mode:", profile_startup_mode_combo_);
+    startup_layout->addRow(profile_start_in_tray_checkbox_);
+    profiles_layout->addWidget(startup_box);
+
+    auto* profile_actions = new QHBoxLayout();
+    auto* save_profile_button = new QPushButton("Save Profile", profiles_tab);
+    auto* import_profile_button = new QPushButton("Import Profile", profiles_tab);
+    auto* export_profile_button = new QPushButton("Export Profile", profiles_tab);
+    connect(save_profile_button, &QPushButton::clicked, this, [this] { save_profile(); });
+    connect(import_profile_button, &QPushButton::clicked, this, [this] { import_profile(); });
+    connect(export_profile_button, &QPushButton::clicked, this, [this] { export_profile(); });
+    profile_actions->addWidget(save_profile_button);
+    profile_actions->addWidget(import_profile_button);
+    profile_actions->addWidget(export_profile_button);
+    profile_actions->addStretch(1);
+    profiles_layout->addLayout(profile_actions);
+    profiles_layout->addWidget(new QLabel(
+        "Save Profile updates shareaudio.cfg beside the app. Export Profile creates a separate copy.", profiles_tab));
+    profiles_layout->addStretch(1);
+    tabs_->addTab(profiles_tab, ui_icon("settings"), "Profiles");
     tabs_->addTab(logs_tab, ui_icon("logs"), "Logs");
     tabs_->setIconSize(QSize(20, 20));
 
@@ -1338,6 +1459,181 @@ QString MainWindow::diagnostics_text() const
     out << "bytes_received=" << status.bytes_received << "\n";
     out << "bytes_played=" << status.bytes_played << "\n";
     out << "dropped_packets=" << status.dropped_packets << "\n";
+void MainWindow::save_profile()
+{
+    write_profile(qstring_path(executable_directory() / "shareaudio.cfg"));
+}
+
+void MainWindow::export_profile()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this,
+        "Export Profile",
+        QDir::homePath() + "/shareaudio-profile.cfg",
+        "ShareAudio profiles (*.cfg)");
+    if (!path.isEmpty()) {
+        write_profile(path);
+    }
+}
+
+void MainWindow::write_profile(const QString& path)
+{
+    StartupConfig config;
+    config.has_properties = true;
+    config.autostart = profile_autostart_checkbox_->isChecked();
+    config.traymode = tray_mode_;
+    config.startintray = profile_start_in_tray_checkbox_->isChecked();
+    config.theme = dark_mode_ ? "dark" : "light";
+    config.audio_mode = to_string(static_cast<AudioMode>(mode_combo_->currentData().toInt()));
+    config.volume_mode = to_string(follow_system_volume_checkbox_
+        ? (follow_system_volume_checkbox_->isChecked() ? VolumeMode::System : VolumeMode::Full)
+        : controller_.config_snapshot().transmitter.volume_mode);
+    config.mute_local_audio = mute_local_audio_checkbox_ && mute_local_audio_checkbox_->isChecked();
+    config.device_id = std_str(capture_combo_->currentData().toString());
+    config.playback_device_id = std_str(playback_combo_->currentData().toString());
+    config.server_ip = std_str(host_input_->text().trimmed());
+
+    const QString selected_mode = profile_startup_mode_combo_->currentData().toString();
+    if (selected_mode == "current") {
+        const auto status = controller_.status_snapshot();
+        const bool sharing = status.sharing_active;
+        const bool listening = status.receiver_connecting || status.receiver_listening;
+        if (!sharing && !listening && config.autostart) {
+            show_error("Start a session or choose Server, Client, or Both as the startup mode.");
+            return;
+        }
+        config.mode = sharing && listening ? "both" : (listening ? "client" : "server");
+    } else {
+        config.mode = std_str(selected_mode);
+    }
+
+    QString error;
+    if (!validate_profile(config, error)) {
+        show_error(error);
+        return;
+    }
+    if (!write_profile_file(path, config, error)) {
+        show_error(QString("Unable to save profile: %1").arg(error));
+        return;
+    }
+    QMessageBox::information(this, "Profile saved", QString("Saved profile to %1").arg(path));
+}
+
+void MainWindow::import_profile()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        "Import Profile",
+        QDir::homePath(),
+        "ShareAudio profiles (*.cfg);;All files (*)");
+    if (path.isEmpty()) {
+        return;
+    }
+
+    auto loaded = load_startup_config(filesystem_path(path));
+    if (!loaded.ok()) {
+        show_error(qstr(loaded.error().message));
+        return;
+    }
+    const StartupConfig& config = loaded.value();
+    QString error;
+    if (!validate_profile(config, error)) {
+        show_error(error);
+        return;
+    }
+
+    const auto status = controller_.status_snapshot();
+    const bool has_active_session = status.sharing_active || status.receiver_connecting || status.receiver_listening;
+    if (has_active_session
+        && QMessageBox::question(
+            this,
+            "Import Profile",
+            "Importing a profile will stop active audio sessions. Continue?",
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+    if (has_active_session) {
+        stop_session();
+    }
+
+    dark_mode_ = config.is_dark_theme();
+    apply_theme();
+    set_tray_mode(config.traymode || config.startintray);
+    start_hidden_ = config.startintray && tray_mode_ && tray_available_;
+    profile_autostart_checkbox_->setChecked(config.autostart);
+    profile_start_in_tray_checkbox_->setChecked(config.startintray);
+    const int startup_mode = profile_startup_mode_combo_->findData(
+        config.has_mode() ? QString::fromStdString(config.mode) : QStringLiteral("server"));
+    profile_startup_mode_combo_->setCurrentIndex(startup_mode >= 0 ? startup_mode : 0);
+
+    QStringList warnings;
+    if (config.has_audio_mode()) {
+        const auto mode = config.parsed_audio_mode();
+        select_combo_data(mode_combo_, QVariant::fromValue(static_cast<int>(*mode)));
+        const auto result = controller_.set_audio_mode(*mode);
+        if (!result.ok()) {
+            warnings.push_back(qstr(result.error().message));
+        }
+    }
+    if (config.has_volume_mode()) {
+        const auto mode = config.parsed_volume_mode();
+        const auto result = controller_.set_volume_mode(*mode);
+        if (!result.ok()) {
+            warnings.push_back(qstr(result.error().message));
+        }
+        if (follow_system_volume_checkbox_) {
+            const QSignalBlocker blocker(follow_system_volume_checkbox_);
+            follow_system_volume_checkbox_->setChecked(*mode == VolumeMode::System);
+        }
+    }
+    if (mute_local_audio_checkbox_) {
+        const auto result = controller_.set_local_audio_muted(config.mute_local_audio);
+        if (!result.ok()) {
+            warnings.push_back(qstr(result.error().message));
+        }
+        const QSignalBlocker blocker(mute_local_audio_checkbox_);
+        mute_local_audio_checkbox_->setChecked(config.mute_local_audio);
+        if (config.mute_local_audio && follow_system_volume_checkbox_) {
+            const QSignalBlocker follow_blocker(follow_system_volume_checkbox_);
+            follow_system_volume_checkbox_->setChecked(false);
+        }
+    }
+
+    bool missing_device = false;
+    const auto select_device = [&missing_device](QComboBox* combo, QComboBox* mirror,
+        const std::vector<AudioDevice>& devices, const std::string& id) {
+        int index = id.empty() ? -1 : combo->findData(qstr(id));
+        if (!id.empty() && index < 0) {
+            missing_device = true;
+        }
+        if (index < 0) {
+            const auto default_device = std::find_if(devices.begin(), devices.end(), [](const AudioDevice& device) {
+                return device.is_default;
+            });
+            if (default_device != devices.end()) {
+                index = combo->findData(qstr(default_device->id));
+            } else if (!devices.empty()) {
+                index = combo->findData(qstr(devices.front().id));
+            }
+        }
+        combo->setCurrentIndex(index);
+        mirror->setCurrentIndex(index);
+    };
+    select_device(capture_combo_, capture_devices_combo_, controller_.list_capture_devices(), config.device_id);
+    select_device(playback_combo_, playback_devices_combo_, controller_.list_playback_devices(), config.playback_device_id);
+    host_input_->setText(qstr(config.server_ip));
+    refresh_status();
+
+    if (missing_device) {
+        warnings.push_back("A profile device is unavailable. The default device was selected instead.");
+    }
+    QMessageBox::information(this, "Profile imported", "The profile is active for this session. Save Profile updates shareaudio.cfg.");
+    if (!warnings.isEmpty()) {
+        show_error(warnings.join('\n'));
+    }
+}
+
     out << "underruns=" << status.underruns << "\n";
     out << "last_error=" << status.last_error << "\n";
     out << "local_ips=";
@@ -1383,6 +1679,12 @@ void MainWindow::apply_startup_config()
             }
         }
     }
+    profile_autostart_checkbox_->setChecked(cfg.autostart);
+    profile_start_in_tray_checkbox_->setChecked(cfg.startintray);
+    const int startup_mode = profile_startup_mode_combo_->findData(
+        cfg.has_mode() ? QString::fromStdString(cfg.mode) : QStringLiteral("server"));
+    profile_startup_mode_combo_->setCurrentIndex(startup_mode >= 0 ? startup_mode : 0);
+
     if (mute_local_audio_checkbox_) {
         (void)controller_.set_local_audio_muted(cfg.mute_local_audio);
         const QSignalBlocker blocker(mute_local_audio_checkbox_);
