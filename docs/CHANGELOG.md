@@ -14,10 +14,18 @@ The format follows a simple staged log.
 
 ## [Unreleased]
 
+-c Remove empty Settings host column
+- Removed the non-interactive Recent hosts placeholder from Settings; host selection remains in Client.
+- Updated the application version to 1.8.1.
+
 -c Add desktop profile management
 - Added desktop profile saving, import, and export for the portable startup configuration.
 - Added startup session and tray options to the Profiles tab.
 - Updated the application version to 1.8.0.
+
+-c Add confirmed desktop close button
+- Added a footer Close button with options to exit completely, minimize to the system tray, or cancel.
+- Updated the application version to 1.7.0.
 
 -c Refresh current desktop documentation
 - Synchronized the protocol, GUI, test coverage, and build references with current implementation.

@@ -745,10 +745,6 @@ void MainWindow::build_ui()
     connect(local_ips_combo_, &QComboBox::activated, this, [this](int) { local_ips_combo_->setCurrentIndex(0); });
     ips_column->addWidget(local_ips_combo_);
     network_row->addLayout(ips_column, 1);
-    auto* hosts_column = new QVBoxLayout();
-    hosts_column->addWidget(new QLabel("Recent hosts", client_box));
-    hosts_column->addWidget(new QLabel("Available in Client", client_box));
-    network_row->addLayout(hosts_column, 1);
     client_box_layout->addLayout(network_row);
     auto* ip_buttons = new QHBoxLayout();
     auto* refresh_ips_button = new QPushButton("Refresh IPs", client_box);
@@ -918,6 +914,29 @@ void MainWindow::build_ui()
     });
     footer_layout->addWidget(theme_button_);
     footer_layout->addWidget(tray_mode_checkbox_);
+
+    auto* close_button = new QPushButton("Close", footer_widget);
+    connect(close_button, &QPushButton::clicked, this, [this] {
+        QMessageBox choice(this);
+        choice.setWindowTitle("Close ShareAudioPC");
+        choice.setIcon(QMessageBox::Question);
+        choice.setText("Do you want to close ShareAudioPC or minimize it to the system tray?");
+        choice.setInformativeText("Closing stops all active audio sessions.");
+        auto* exit_button = choice.addButton("Close Application", QMessageBox::DestructiveRole);
+        auto* tray_button = choice.addButton("Minimize to Tray", QMessageBox::ActionRole);
+        tray_button->setEnabled(tray_available_);
+        auto* cancel_button = choice.addButton(QMessageBox::Cancel);
+        choice.setDefaultButton(cancel_button);
+        choice.setEscapeButton(cancel_button);
+        choice.exec();
+
+        if (choice.clickedButton() == exit_button) {
+            exit_from_tray();
+        } else if (choice.clickedButton() == tray_button) {
+            hide_to_tray();
+        }
+    });
+    footer_layout->addWidget(close_button);
 
     help_footer_button_ = new QPushButton("Help", footer_widget);
     help_footer_button_->setIcon(ui_icon("help"));
@@ -1436,29 +1455,6 @@ void MainWindow::show_error(const QString& message)
     QMessageBox::warning(this, "ShareAudioPC", message);
 }
 
-QString MainWindow::diagnostics_text() const
-{
-    const auto status = controller_.status_snapshot();
-    std::ostringstream out;
-    out << "ShareAudioPC " << SHAREAUDIO_VERSION << "\n";
-    out << "state=" << to_string(status.mode) << "\n";
-    out << "sharing_active=" << (status.sharing_active ? "true" : "false") << "\n";
-    out << "receiver_connecting=" << (status.receiver_connecting ? "true" : "false") << "\n";
-    out << "receiver_listening=" << (status.receiver_listening ? "true" : "false") << "\n";
-    out << "port=" << status.port << "\n";
-    out << "selected_mode=" << to_string(status.selected_mode) << "\n";
-    out << "volume_mode=" << to_string(status.volume_mode) << "\n";
-    out << "system_volume_gain=" << std::fixed << std::setprecision(4) << status.system_volume_gain << "\n";
-    out << "system_volume_tracking=" << to_string(status.system_volume_tracking) << "\n";
-    out << "mute_local_audio_requested=" << (status.mute_local_audio_requested ? "true" : "false") << "\n";
-    out << "local_audio_muted=" << (status.local_audio_muted ? "true" : "false") << "\n";
-    out << "detected_mode=" << (status.has_detected_mode ? to_string(status.detected_mode) : "-") << "\n";
-    out << "host=" << status.host << "\n";
-    out << "connected_clients=" << status.connected_clients << "\n";
-    out << "bytes_sent=" << status.bytes_sent << "\n";
-    out << "bytes_received=" << status.bytes_received << "\n";
-    out << "bytes_played=" << status.bytes_played << "\n";
-    out << "dropped_packets=" << status.dropped_packets << "\n";
 void MainWindow::save_profile()
 {
     write_profile(qstring_path(executable_directory() / "shareaudio.cfg"));
@@ -1634,6 +1630,29 @@ void MainWindow::import_profile()
     }
 }
 
+QString MainWindow::diagnostics_text() const
+{
+    const auto status = controller_.status_snapshot();
+    std::ostringstream out;
+    out << "ShareAudioPC " << SHAREAUDIO_VERSION << "\n";
+    out << "state=" << to_string(status.mode) << "\n";
+    out << "sharing_active=" << (status.sharing_active ? "true" : "false") << "\n";
+    out << "receiver_connecting=" << (status.receiver_connecting ? "true" : "false") << "\n";
+    out << "receiver_listening=" << (status.receiver_listening ? "true" : "false") << "\n";
+    out << "port=" << status.port << "\n";
+    out << "selected_mode=" << to_string(status.selected_mode) << "\n";
+    out << "volume_mode=" << to_string(status.volume_mode) << "\n";
+    out << "system_volume_gain=" << std::fixed << std::setprecision(4) << status.system_volume_gain << "\n";
+    out << "system_volume_tracking=" << to_string(status.system_volume_tracking) << "\n";
+    out << "mute_local_audio_requested=" << (status.mute_local_audio_requested ? "true" : "false") << "\n";
+    out << "local_audio_muted=" << (status.local_audio_muted ? "true" : "false") << "\n";
+    out << "detected_mode=" << (status.has_detected_mode ? to_string(status.detected_mode) : "-") << "\n";
+    out << "host=" << status.host << "\n";
+    out << "connected_clients=" << status.connected_clients << "\n";
+    out << "bytes_sent=" << status.bytes_sent << "\n";
+    out << "bytes_received=" << status.bytes_received << "\n";
+    out << "bytes_played=" << status.bytes_played << "\n";
+    out << "dropped_packets=" << status.dropped_packets << "\n";
     out << "underruns=" << status.underruns << "\n";
     out << "last_error=" << status.last_error << "\n";
     out << "local_ips=";
@@ -1655,6 +1674,12 @@ void MainWindow::apply_startup_config()
     }
 
     const auto& cfg = cfg_result.value();
+
+    profile_autostart_checkbox_->setChecked(cfg.autostart);
+    profile_start_in_tray_checkbox_->setChecked(cfg.startintray);
+    const int startup_mode = profile_startup_mode_combo_->findData(
+        cfg.has_mode() ? QString::fromStdString(cfg.mode) : QStringLiteral("server"));
+    profile_startup_mode_combo_->setCurrentIndex(startup_mode >= 0 ? startup_mode : 0);
 
     dark_mode_ = cfg.is_dark_theme();
     apply_theme();
@@ -1679,12 +1704,6 @@ void MainWindow::apply_startup_config()
             }
         }
     }
-    profile_autostart_checkbox_->setChecked(cfg.autostart);
-    profile_start_in_tray_checkbox_->setChecked(cfg.startintray);
-    const int startup_mode = profile_startup_mode_combo_->findData(
-        cfg.has_mode() ? QString::fromStdString(cfg.mode) : QStringLiteral("server"));
-    profile_startup_mode_combo_->setCurrentIndex(startup_mode >= 0 ? startup_mode : 0);
-
     if (mute_local_audio_checkbox_) {
         (void)controller_.set_local_audio_muted(cfg.mute_local_audio);
         const QSignalBlocker blocker(mute_local_audio_checkbox_);

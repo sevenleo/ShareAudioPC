@@ -27,7 +27,7 @@ The global window structure is:
 
 1. **Connection Status** strip with `State`, `Local IP`, `Port`, `Receiver`, and inline `Msg`.
 2. Tab bar containing **Home**, **Server**, **Client**, **Settings**, and **Logs**.
-3. Persistent footer with application version, theme control, **Minimize to tray**, and `Help`.
+3. Persistent footer with application version, theme control, **Minimize to tray**, `Close`, and `Help`.
 
 The status captions and values are paired immediately beside each other with consistent spacing. The `Msg` caption and value are shown only when `last_error` exists; it must not compress the other status fields or replace the session state. The status strip and footer remain visible on every tab.
 
@@ -57,7 +57,7 @@ The following inventory is the minimum functional surface expected in the design
 | Connection Status | State, Local IP, Port, Receiver, Msg |
 | Server (Transmitter) | `Start` / `Stop`, Windows-only `Follow system volume` and `Mute local audio`, `AudioMode`, `Audio Device`, `Clients`, current system volume |
 | Client (Receiver) | `Connect` / `Disconnect`, `Transmitter IP`, `Audio Speaker`, `Stream Mode` |
-| Network & Hardware | Local IP list, `Refresh`, `Copy Selected IP`, recent hosts, capture source list, playback output list, `Refresh Devices List` |
+| Network & Hardware | Local IP list, `Refresh`, `Copy Selected IP`, capture source list, playback output list, `Refresh Devices List` |
 | Diagnostics & Help | Bytes Sent, Packets Produced, Packets Dropped, Bytes Received, Bytes Played, Jitter Buffer Bytes, Playback Underruns, event log, `Copy Diagnostics to Clipboard`, `Help Guide` |
 | General | Application name, version, and default port |
 | Home | Grouped Server `Start` / `Stop` and Client `Connect` / `Disconnect` controls |
@@ -65,7 +65,7 @@ The following inventory is the minimum functional surface expected in the design
 | Client | Receiver configuration and controls |
 | Settings | Scrollable General, Network, and Devices groups |
 | Logs | Session statistics, system event log, diagnostics copy, and help |
-| Footer | `Minimize to tray`, application version, `Dark Theme` / `Light Theme`, and `Help` |
+| Footer | Application version, `Dark Theme` / `Light Theme`, `Minimize to tray`, `Close`, and `Help` |
 | System tray | `Show Window` / `Hide Window`, checkable `Minimize to tray`, `Exit` |
 
 The design must include visual states for every toggle action:
@@ -139,6 +139,7 @@ Design the following as one coherent desktop application:
      - checkable Minimize to tray;
      - Exit.
    - When tray mode is enabled, minimizing or closing the window hides it without stopping active audio sessions.
+   - The footer `Close` button confirms whether to close the application completely, minimize to the system tray while keeping audio sessions active, or cancel. The first two choices are independent of the tray-mode setting; tray minimization requires an available system tray.
    - Single-clicking or double-clicking the tray icon restores the window.
 
 8. **Startup and error states**

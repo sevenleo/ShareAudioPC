@@ -238,7 +238,8 @@ GUI behavior:
 - The GUI embeds the Project Nayuki QR Code generator source and creates QR images with Qt; see `third_party/README.md` for attribution and licensing.
 - The GUI can keep running in the system tray when minimized or closed if tray mode is enabled.
 - The footer provides a runtime-only `Dark Theme`/`Light Theme` button; it changes colors without changing the active layout or sessions.
-- The footer provides application version, `Minimize to tray`, `Dark Theme` / `Light Theme`, and `Help` on every tab.
+- The footer provides application version, `Dark Theme` / `Light Theme`, `Minimize to tray`, `Close`, and `Help` on every tab.
+- `Close` opens a confirmation with `Close Application` to stop active sessions and exit completely, `Minimize to Tray` to keep sessions running in the system tray, and `Cancel` to return to the window. The exit and tray choices work independently of the tray-mode checkbox; the tray choice requires an available system tray.
 - On Windows, the GUI synchronizes the native title bar with the selected light or dark theme through Desktop Window Manager; on Linux, the desktop environment owns the outer decoration.
 - The GUI does not display simulated CPU, latency, packet-loss, codec, interface-name, or static health values.
 - The status `State` text comes from the shared session mode: `Idle`, `Sharing`, `Connecting`, `Listening`, `Sharing + Connecting`, or `Sharing + Listening`. Errors are shown separately in `Msg`; they do not replace the session mode.
@@ -293,7 +294,7 @@ GUI config behavior:
 - If `STARTINTRAY=true`, the GUI starts hidden in the system tray when the system tray is available; this also enables tray mode for the current run.
 - If the system tray is unavailable, tray options are ignored and the GUI opens normally.
 - The tray menu exposes `Show Window`/`Hide Window`, a runtime-only `Minimize to tray` toggle, and `Exit`.
-- `Exit` from the tray menu is the explicit way to close the GUI while tray mode is active.
+- The footer's `Close Application` confirmation and the tray menu's `Exit` action close the GUI even when tray mode is active.
 - `THEME=light` or `THEME=dark` selects the startup palette. The footer button changes it only for the current execution and never rewrites `shareaudio.cfg`.
 - Invalid or incomplete config opens the GUI normally without autostart.
 - Users can change tray mode at runtime through the GUI or tray menu; this does not rewrite `shareaudio.cfg`.
@@ -1238,7 +1239,7 @@ The initial project prompt proposed a C#/.NET/WinUI or WPF Windows application u
 | Settings / Network & Hardware | Audio Devices | Lists capture sources and playback speakers; refresh updates both lists and selectors. |
 | Logs / Diagnostics & Help | Counters/logs | Shows runtime bytes, packets, dropped packets, jitter-buffer bytes, underruns, and controller event logs. |
 | Logs / Diagnostics & Help | Copy Diagnostics | Copies version, state, modes, gain/tracking, mute state, host, counters, IPs, errors, and logs. |
-| Footer/tray | Tray, theme, help | Tray mode hides on minimize/close; theme toggles only for the current process; Help opens a compact dialog with a clickable link to the official GitHub project page. |
+| Footer/tray | Tray, theme, close, help | Tray mode hides on native minimize/close; the footer Close button confirms a full exit or hiding in the system tray; theme toggles only for the current process; Help opens a compact dialog with a clickable link to the official GitHub project page. |
 
 Session-mode precedence is combined sharing/listening, sharing, connecting, listening, then idle. `last_error` is rendered independently in `Msg` and does not replace the session mode. The transmitter and receiver remain independent controls across the Home, Server, and Client tabs; Settings provides network and device information, while Logs provides monitoring and diagnostics.
 
