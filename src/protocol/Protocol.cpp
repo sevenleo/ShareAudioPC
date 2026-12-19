@@ -86,6 +86,49 @@ Result<void> validate_stream_header(const StreamHeader& header)
 
 } // namespace
 
+Result<std::vector<std::uint8_t>> UdpAudioProtocol::encode(const UdpAudioPacket& packet)
+{
+    if ((packet.codec != StreamCodec::PcmS16Le && packet.codec != StreamCodec::Opus)
+        || packet.frame_count == 0 || packet.payload.empty()
+        || packet.payload.size() > max_datagram_size - header_size
+        || (packet.codec == StreamCodec::PcmS16Le && packet.payload.size() != packet.frame_count * 4U)) {
+        return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::ProtocolError, "Invalid UDP audio packet."));
+    }
+    std::vector<std::uint8_t> bytes(header_size + packet.payload.size());
+    bytes[0] = 'S'; bytes[1] = 'A'; bytes[2] = 'U'; bytes[3] = '1';
+    bytes[4] = 1; bytes[5] = 1; bytes[6] = static_cast<std::uint8_t>(packet.codec);
+    for (std::size_t i = 0; i < 8; ++i) bytes[8 + i] = static_cast<std::uint8_t>(packet.session_id >> (56U - i * 8U));
+    for (std::size_t i = 0; i < 4; ++i) {
+        bytes[16 + i] = static_cast<std::uint8_t>(packet.sequence >> (24U - i * 8U));
+        bytes[20 + i] = static_cast<std::uint8_t>(packet.timestamp >> (24U - i * 8U));
+    }
+    bytes[24] = static_cast<std::uint8_t>(packet.payload.size() >> 8U);
+    bytes[25] = static_cast<std::uint8_t>(packet.payload.size());
+    bytes[26] = static_cast<std::uint8_t>(packet.frame_count >> 8U);
+    bytes[27] = static_cast<std::uint8_t>(packet.frame_count);
+    std::copy(packet.payload.begin(), packet.payload.end(), bytes.begin() + header_size);
+    return Result<std::vector<std::uint8_t>>::success(std::move(bytes));
+}
+
+Result<UdpAudioPacket> UdpAudioProtocol::decode(std::span<const std::uint8_t> bytes)
+{
+    auto invalid = [] { return Result<UdpAudioPacket>::failure(make_error(ErrorCode::ProtocolError, "Invalid UDP audio packet.")); };
+    if (bytes.size() < header_size || bytes.size() > max_datagram_size ||
+        bytes[0] != 'S' || bytes[1] != 'A' || bytes[2] != 'U' || bytes[3] != '1' ||
+        bytes[4] != 1 || bytes[5] != 1 || bytes[7] != 0 || (bytes[6] != 1 && bytes[6] != 2)) return invalid();
+    const auto size = (static_cast<std::size_t>(bytes[24]) << 8U) | bytes[25];
+    const auto frames = static_cast<std::uint16_t>((static_cast<unsigned>(bytes[26]) << 8U) | bytes[27]);
+    if (size == 0 || size != bytes.size() - header_size || frames == 0 || (bytes[6] == 1 && size != frames * 4U)) return invalid();
+    UdpAudioPacket packet;
+    packet.codec = static_cast<StreamCodec>(bytes[6]);
+    for (std::size_t i = 0; i < 8; ++i) packet.session_id = (packet.session_id << 8U) | bytes[8 + i];
+    packet.sequence = read_u32_be(bytes, 16);
+    packet.timestamp = read_u32_be(bytes, 20);
+    packet.frame_count = frames;
+    packet.payload.assign(bytes.begin() + header_size, bytes.end());
+    return Result<UdpAudioPacket>::success(std::move(packet));
+}
+
 Result<std::array<std::uint8_t, ProtocolWriter::stream_header_size>> ProtocolWriter::make_stream_header(const StreamHeader& header)
 {
     auto validation = validate_stream_header(header);

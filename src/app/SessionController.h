@@ -69,6 +69,7 @@ struct SessionStatus {
     std::size_t bytes_received {};
     std::size_t bytes_played {};
     std::size_t packets_produced {};
+    std::size_t transmitter_queued_packets {};
     std::size_t dropped_packets {};
     std::size_t underruns {};
     std::size_t jitter_buffer_depth {};
@@ -89,6 +90,7 @@ public:
         std::string capture_device_id = {},
         VolumeMode volume_mode = VolumeMode::Full);
     Result<void> set_volume_mode(VolumeMode volume_mode);
+    Result<void> set_audio_mode(AudioMode mode);
     Result<void> set_local_audio_muted(bool muted);
     Result<void> stop_sharing();
     Result<void> start_listening(std::string host, std::string playback_device_id = {});
@@ -110,11 +112,13 @@ private:
     void add_log(std::string message);
     void add_log_locked(const std::string& message);
     void finish_listening();
+    void start_transmitter_worker(PcmTransmitterPipeline* transmitter, PcmBroadcastServer* server);
     void start_volume_monitor(IAudioCapture* capture, PcmTransmitterPipeline* transmitter);
     void stop_volume_monitor();
     [[nodiscard]] SessionMode derived_mode_locked() const;
 
     mutable std::mutex mutex_;
+    std::recursive_mutex sharing_mutex_;
     std::condition_variable state_changed_;
     AppConfig config_;
     SessionControllerOptions options_;

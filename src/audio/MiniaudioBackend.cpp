@@ -8,12 +8,14 @@
 #include "app/Logger.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace shareaudio {
 namespace {
 
-constexpr std::size_t playback_buffer_frames = 48000;
+constexpr ma_uint32 requested_playback_period_frames = 480;
+constexpr std::size_t minimum_playback_buffer_frames = 960;
 
 std::string miniaudio_error(ma_result result, const std::string& context)
 {
@@ -328,11 +330,20 @@ Result<ma_device_id> MiniaudioPlayback::find_device_id(const std::string& id) co
 
 Result<void> MiniaudioPlayback::initialize(const AudioFormat& format, std::string device_id)
 {
-    std::scoped_lock lock(mutex_);
-    shutdown();
-    format_ = format;
-    device_id_ = std::move(device_id);
-    max_buffer_bytes_ = playback_buffer_frames * static_cast<std::size_t>(format_.bytes_per_frame());
+    std::scoped_lock lifecycle(lifecycle_mutex_);
+    shutdown_locked();
+    if (format.sample_rate <= 0 || format.channels <= 0 || format.bytes_per_frame() <= 0)
+        return Result<void>::failure(make_error(ErrorCode::InvalidArgument, "Invalid playback format."));
+    {
+        std::scoped_lock lock(mutex_);
+        format_ = format;
+        device_id_ = std::move(device_id);
+        buffer_ = std::make_unique<PcmRateBuffer>(minimum_playback_buffer_frames, static_cast<std::size_t>(format_.channels));
+        source_clock_ratio_ = sink_clock_ratio_ = 1.0;
+        clock_anchor_ = {};
+        output_frames_ = anchor_frames_ = 0;
+        stats_ = {};
+    }
 
     auto context = ensure_context();
     if (!context.ok()) {
@@ -343,7 +354,9 @@ Result<void> MiniaudioPlayback::initialize(const AudioFormat& format, std::strin
     config.playback.format = ma_format_s16;
     config.playback.channels = static_cast<ma_uint32>(format_.channels);
     config.sampleRate = static_cast<ma_uint32>(format_.sample_rate);
+    config.periodSizeInFrames = requested_playback_period_frames;
     config.dataCallback = &MiniaudioPlayback::data_callback;
+    config.performanceProfile = ma_performance_profile_low_latency;
     config.notificationCallback = &MiniaudioPlayback::notification_callback;
     config.pUserData = this;
 
@@ -357,19 +370,32 @@ Result<void> MiniaudioPlayback::initialize(const AudioFormat& format, std::strin
         config.playback.pDeviceID = &selected;
     }
 
-    const ma_result result = ma_device_init(&context_, &config, &device_);
+    ma_result result = ma_device_init(&context_, &config, &device_);
+    if (result != MA_SUCCESS) {
+        config.periodSizeInFrames = 0;
+        result = ma_device_init(&context_, &config, &device_);
+    }
     if (result != MA_SUCCESS) {
         return Result<void>::failure(make_error(ErrorCode::AudioError, miniaudio_error(result, "ma_device_init playback")));
     }
 
     device_initialized_ = true;
+    const auto actual_period = static_cast<std::size_t>(device_.playback.internalPeriodSizeInFrames);
+    const auto safe_period = actual_period == 0 ? static_cast<std::size_t>(requested_playback_period_frames) : actual_period;
+    const auto capacity_frames = std::max(minimum_playback_buffer_frames, safe_period * 2);
+    {
+        std::scoped_lock lock(mutex_);
+        buffer_ = std::make_unique<PcmRateBuffer>(capacity_frames, static_cast<std::size_t>(format_.channels));
+        stats_.buffer_capacity_frames = capacity_frames;
+        stats_.callback_period_frames = actual_period;
+    }
     Logger::info("miniaudio playback initialized.");
     return Result<void>::success();
 }
 
 Result<void> MiniaudioPlayback::start()
 {
-    std::scoped_lock lock(mutex_);
+    std::scoped_lock lifecycle(lifecycle_mutex_);
     if (!device_initialized_) {
         return Result<void>::failure(make_error(ErrorCode::InvalidState, "miniaudio playback is not initialized."));
     }
@@ -388,22 +414,23 @@ Result<void> MiniaudioPlayback::submit(std::span<const std::uint8_t> pcm)
         return Result<void>::failure(make_error(ErrorCode::InvalidState, "miniaudio playback is not initialized."));
     }
 
-    if (buffer_.size() + pcm.size() > max_buffer_bytes_) {
-        const auto excess = buffer_.size() + pcm.size() - max_buffer_bytes_;
-        for (std::size_t i = 0; i < excess && !buffer_.empty(); ++i) {
-            buffer_.pop_front();
-        }
-        ++stats_.overruns;
-    }
-
-    buffer_.insert(buffer_.end(), pcm.begin(), pcm.end());
+    if (!buffer_ || pcm.size() % static_cast<std::size_t>(format_.bytes_per_frame()) != 0)
+        return Result<void>::failure(make_error(ErrorCode::InvalidArgument, "PCM data is not frame-aligned."));
+    if (buffer_->push(pcm) != 0) ++stats_.overruns;
     stats_.bytes_processed += pcm.size();
     return Result<void>::success();
 }
 
+void MiniaudioPlayback::set_clock_ratio(double ratio)
+{
+    if (!std::isfinite(ratio)) return;
+    std::scoped_lock lock(mutex_);
+    source_clock_ratio_ = std::clamp(ratio, 0.995, 1.005);
+}
+
 void MiniaudioPlayback::stop()
 {
-    std::scoped_lock lock(mutex_);
+    std::scoped_lock lifecycle(lifecycle_mutex_);
     if (device_initialized_) {
         ma_device_stop(&device_);
     }
@@ -411,15 +438,21 @@ void MiniaudioPlayback::stop()
 
 void MiniaudioPlayback::shutdown()
 {
-    if (device_initialized_) {
+    std::scoped_lock lifecycle(lifecycle_mutex_);
+    shutdown_locked();
+}
+
+void MiniaudioPlayback::shutdown_locked()
+{
+    if (device_initialized_.exchange(false)) {
         ma_device_uninit(&device_);
-        device_initialized_ = false;
     }
     if (context_initialized_) {
         ma_context_uninit(&context_);
         context_initialized_ = false;
     }
-    buffer_.clear();
+    std::scoped_lock lock(mutex_);
+    buffer_.reset();
 }
 
 std::vector<AudioDevice> MiniaudioPlayback::devices() const
@@ -430,7 +463,11 @@ std::vector<AudioDevice> MiniaudioPlayback::devices() const
 AudioStats MiniaudioPlayback::stats() const
 {
     std::scoped_lock lock(mutex_);
-    return stats_;
+    auto stats = stats_;
+    stats.buffered_frames = buffer_ ? buffer_->pending_frames() : 0;
+    if (buffer_) stats.buffer_capacity_frames = buffer_->capacity_frames();
+    stats.clock_ratio = std::clamp(source_clock_ratio_ / sink_clock_ratio_, 0.995, 1.005);
+    return stats;
 }
 
 void MiniaudioPlayback::data_callback(ma_device* device, void* output, const void* input, ma_uint32 frame_count)
@@ -458,12 +495,27 @@ void MiniaudioPlayback::fill_output(void* output, ma_uint32 frame_count)
     auto* out = static_cast<std::uint8_t*>(output);
 
     std::scoped_lock lock(mutex_);
-    std::size_t written = 0;
-    while (written < byte_count && !buffer_.empty()) {
-        out[written++] = buffer_.front();
-        buffer_.pop_front();
+    stats_.callback_period_frames = frame_count;
+    const auto now = std::chrono::steady_clock::now();
+    output_frames_ += frame_count;
+    if (clock_anchor_ == std::chrono::steady_clock::time_point {}) {
+        clock_anchor_ = now;
+        anchor_frames_ = output_frames_;
+    } else {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - clock_anchor_).count();
+        if (elapsed >= 3000000000LL) {
+            const double expected = static_cast<double>(elapsed) * format_.sample_rate / 1000000000.0;
+            const double observed = static_cast<double>(output_frames_ - anchor_frames_) / expected;
+            if (elapsed <= 10000000000LL && observed >= 0.98 && observed <= 1.02) {
+                sink_clock_ratio_ += (std::clamp(observed, 0.995, 1.005) - sink_clock_ratio_) * 0.25;
+            }
+            clock_anchor_ = now;
+            anchor_frames_ = output_frames_;
+        }
     }
-
+    const double ratio = std::clamp(source_clock_ratio_ / sink_clock_ratio_, 0.995, 1.005);
+    const auto written_frames = buffer_ ? buffer_->read({out, byte_count}, ratio) : 0;
+    const auto written = written_frames * static_cast<std::size_t>(format_.bytes_per_frame());
     if (written < byte_count) {
         std::memset(out + written, 0, byte_count - written);
         ++stats_.underruns;

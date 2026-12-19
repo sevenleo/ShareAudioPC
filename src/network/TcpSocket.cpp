@@ -3,7 +3,17 @@
 #include "app/Logger.h"
 
 #include <chrono>
+#include <limits>
 #include <string>
+#include <thread>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <cerrno>
+#include <sys/select.h>
+#include <sys/socket.h>
+#endif
 
 namespace shareaudio {
 namespace {
@@ -48,41 +58,127 @@ TcpSocket::~TcpSocket()
     close();
 }
 
-Result<TcpSocket> TcpSocket::connect_to(const std::string& host, std::uint16_t port)
+Result<TcpSocket> TcpSocket::connect_to(const std::string& host, std::uint16_t port,
+    std::function<bool()> cancelled)
 {
+    if (cancelled && cancelled()) {
+        return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, "Connection cancelled."));
+    }
     auto io = std::make_shared<asio::io_context>();
     auto socket = std::make_shared<Tcp::socket>(*io);
-
     asio::error_code error;
     Tcp::resolver resolver(*io);
-    auto endpoints = resolver.resolve(host, std::to_string(port), error);
-    if (error) {
-        return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, asio_error_message("resolve", error)));
-    }
-
-    asio::steady_timer timer(*io);
-    asio::error_code connect_error = asio::error::would_block;
-
-    asio::async_connect(*socket, endpoints, [&](const asio::error_code& async_error, const Tcp::endpoint&) {
-        connect_error = async_error;
-        timer.cancel();
+    Tcp::resolver::results_type endpoints;
+    bool resolved = false;
+    resolver.async_resolve(host, std::to_string(port), [&](const asio::error_code& result_error,
+        Tcp::resolver::results_type result) {
+        error = result_error;
+        endpoints = std::move(result);
+        resolved = true;
     });
-
-    timer.expires_after(std::chrono::seconds(5));
-    timer.async_wait([&](const asio::error_code& timer_error) {
-        if (!timer_error && connect_error == asio::error::would_block) {
-            connect_error = asio::error::timed_out;
-            asio::error_code ignored;
-            socket->close(ignored);
+    while (!resolved) {
+        io->poll();
+        if (cancelled && cancelled()) {
+            resolver.cancel();
+            io->restart();
+            return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, "Connection cancelled."));
         }
-    });
-
-    io->run();
-    if (connect_error == asio::error::timed_out) {
-        return Result<TcpSocket>::failure(make_error(ErrorCode::Timeout, "Connection timed out."));
+        if (!resolved) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (connect_error) {
-        return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, asio_error_message("connect", connect_error)));
+    if (error) return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, asio_error_message("resolve", error)));
+    if (cancelled && cancelled()) return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, "Connection cancelled."));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool connected = false;
+    for (const auto& endpoint : endpoints) {
+        socket->open(endpoint.endpoint().protocol(), error);
+        if (error) continue;
+        socket->non_blocking(true, error);
+        if (error) {
+            socket->close();
+            continue;
+        }
+        socket->connect(endpoint.endpoint(), error);
+        if (!error) {
+            connected = true;
+            break;
+        }
+        if (error != asio::error::would_block && error != asio::error::in_progress && error != asio::error::try_again) {
+            socket->close();
+            continue;
+        }
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (cancelled && cancelled()) {
+                socket->close();
+                return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, "Connection cancelled."));
+            }
+            fd_set write_set;
+            fd_set error_set;
+            FD_ZERO(&write_set);
+            FD_ZERO(&error_set);
+            const auto native = socket->native_handle();
+            FD_SET(native, &write_set);
+            FD_SET(native, &error_set);
+            timeval wait { 0, 25000 };
+#ifdef _WIN32
+            const int ready = ::select(0, nullptr, &write_set, &error_set, &wait);
+            constexpr int select_error = SOCKET_ERROR;
+#else
+            const int ready = ::select(native + 1, nullptr, &write_set, &error_set, &wait);
+            constexpr int select_error = -1;
+#endif
+            if (ready == 0) continue;
+            if (ready == select_error) {
+#ifdef _WIN32
+                error = asio::error_code(WSAGetLastError(), asio::error::get_system_category());
+#else
+                error = asio::error_code(errno, asio::error::get_system_category());
+#endif
+                break;
+            }
+            int socket_error = 0;
+#ifdef _WIN32
+            int error_size = sizeof(socket_error);
+            const int getsockopt_result = ::getsockopt(native, SOL_SOCKET, SO_ERROR,
+                reinterpret_cast<char*>(&socket_error), &error_size);
+#else
+            socklen_t error_size = sizeof(socket_error);
+            const int getsockopt_result = ::getsockopt(native, SOL_SOCKET, SO_ERROR, &socket_error, &error_size);
+#endif
+            if (getsockopt_result != 0) {
+#ifdef _WIN32
+                error = asio::error_code(WSAGetLastError(), asio::error::get_system_category());
+#else
+                error = asio::error_code(errno, asio::error::get_system_category());
+#endif
+                break;
+            }
+            if (socket_error == 0) {
+                connected = true;
+                error.clear();
+            } else {
+                error = asio::error_code(socket_error, asio::error::get_system_category());
+            }
+            break;
+        }
+        if (connected) break;
+        socket->close();
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Result<TcpSocket>::failure(make_error(ErrorCode::Timeout, "Connection timed out."));
+        }
+    }
+    if (cancelled && cancelled()) {
+        socket->close();
+        return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, "Connection cancelled."));
+    }
+    if (!connected) {
+        return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, asio_error_message("connect", error)));
+    }
+    socket->non_blocking(false, error);
+    if (error) {
+        socket->close();
+        return Result<TcpSocket>::failure(make_error(ErrorCode::NetworkError, asio_error_message("configure socket", error)));
     }
 
     // Disable Nagle so small audio packets are sent immediately instead of being coalesced.
@@ -103,6 +199,77 @@ Result<void> TcpSocket::send_all(std::span<const std::uint8_t> bytes)
     if (error) {
         return Result<void>::failure(make_error(ErrorCode::NetworkError, asio_error_message("send", error)));
     }
+    return Result<void>::success();
+}
+
+Result<void> TcpSocket::send_all_with_timeout(std::span<const std::uint8_t> bytes, std::uint32_t timeout_ms)
+{
+    std::scoped_lock operation_lock(socket_operation_mutex_);
+    if (!valid() || timeout_ms == 0)
+        return Result<void>::failure(make_error(ErrorCode::InvalidArgument, "Invalid TCP send timeout."));
+    asio::error_code error;
+    socket_->non_blocking(true, error);
+    if (error) return Result<void>::failure(make_error(ErrorCode::NetworkError, asio_error_message("enable nonblocking send", error)));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::size_t sent = 0;
+    while (sent < bytes.size()) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::microseconds::zero()) {
+            error = asio::error::timed_out;
+            break;
+        }
+        fd_set write_set;
+        FD_ZERO(&write_set);
+        const auto native = socket_->native_handle();
+#ifdef _WIN32
+        if (native == INVALID_SOCKET) { error = asio::error::bad_descriptor; break; }
+#else
+        if (native < 0 || native >= FD_SETSIZE) { error = asio::error::bad_descriptor; break; }
+#endif
+        FD_SET(native, &write_set);
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+        const auto microseconds = remaining - seconds;
+        timeval wait { static_cast<long>(seconds.count()), static_cast<long>(microseconds.count()) };
+#ifdef _WIN32
+        const int ready = ::select(0, nullptr, &write_set, nullptr, &wait);
+        constexpr int select_error = SOCKET_ERROR;
+#else
+        const int ready = ::select(native + 1, nullptr, &write_set, nullptr, &wait);
+        constexpr int select_error = -1;
+#endif
+        if (ready == 0) { error = asio::error::timed_out; break; }
+        if (ready == select_error) {
+#ifdef _WIN32
+            error = asio::error_code(WSAGetLastError(), asio::error::get_system_category());
+#else
+            error = asio::error_code(errno, asio::error::get_system_category());
+#endif
+            break;
+        }
+        const auto count = socket_->write_some(asio::buffer(bytes.data() + sent, bytes.size() - sent), error);
+        if (error == asio::error::would_block || error == asio::error::try_again) { error.clear(); continue; }
+        if (error) break;
+        if (count == 0) { error = asio::error::eof; break; }
+        sent += count;
+    }
+    asio::error_code restore_error;
+    if (socket_->is_open()) socket_->non_blocking(false, restore_error);
+    if (error == asio::error::timed_out)
+        return Result<void>::failure(make_error(ErrorCode::Timeout, "Bounded TCP send timed out after "
+            + std::to_string(timeout_ms) + " ms."));
+    if (error) return Result<void>::failure(make_error(ErrorCode::NetworkError, asio_error_message("bounded TCP send", error)));
+    if (restore_error) return Result<void>::failure(make_error(ErrorCode::NetworkError, asio_error_message("restore TCP blocking mode", restore_error)));
+    return Result<void>::success();
+}
+
+Result<void> TcpSocket::set_send_buffer_size(std::size_t bytes)
+{
+    if (!valid() || bytes == 0 || bytes > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return Result<void>::failure(make_error(ErrorCode::InvalidArgument, "Invalid TCP send buffer size."));
+    asio::error_code error;
+    socket_->set_option(asio::socket_base::send_buffer_size(static_cast<int>(bytes)), error);
+    if (error) return Result<void>::failure(make_error(ErrorCode::NetworkError, asio_error_message("set TCP send buffer", error)));
     return Result<void>::success();
 }
 
@@ -127,38 +294,62 @@ Result<std::vector<std::uint8_t>> TcpSocket::receive_with_timeout(std::size_t by
         return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::NetworkError, "Cannot receive on a closed socket."));
     }
 
-    asio::steady_timer timer(*io_);
     std::vector<std::uint8_t> output(byte_count);
-    asio::error_code read_error = asio::error::would_block;
+    if (byte_count == 0) return Result<std::vector<std::uint8_t>>::success(std::move(output));
 
-    asio::async_read(*socket_, asio::buffer(output.data(), output.size()), [&](const asio::error_code& async_error, std::size_t) {
-        read_error = async_error;
-        timer.cancel();
-    });
-
-    timer.expires_after(std::chrono::milliseconds(timeout_ms));
-    timer.async_wait([&](const asio::error_code& timer_error) {
-        if (!timer_error && read_error == asio::error::would_block) {
-            read_error = asio::error::timed_out;
-            asio::error_code ignored;
-            socket_->cancel(ignored);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::size_t received = 0;
+    while (received < output.size()) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::microseconds::zero()) {
+            return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::Timeout, "Receive timed out."));
         }
-    });
 
-    io_->restart();
-    io_->run();
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        const auto native = socket_->native_handle();
+        FD_SET(native, &read_set);
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+        const auto microseconds = remaining - seconds;
+        timeval wait { static_cast<long>(seconds.count()), static_cast<long>(microseconds.count()) };
+#ifdef _WIN32
+        const int ready = ::select(0, &read_set, nullptr, nullptr, &wait);
+        constexpr int select_error = SOCKET_ERROR;
+#else
+        const int ready = ::select(native + 1, &read_set, nullptr, nullptr, &wait);
+        constexpr int select_error = -1;
+#endif
+        if (ready == 0) {
+            return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::Timeout, "Receive timed out."));
+        }
+        if (ready == select_error) {
+#ifdef _WIN32
+            const auto error = asio::error_code(WSAGetLastError(), asio::error::get_system_category());
+#else
+            const auto error = asio::error_code(errno, asio::error::get_system_category());
+#endif
+            return Result<std::vector<std::uint8_t>>::failure(
+                make_error(ErrorCode::NetworkError, asio_error_message("receive_with_timeout", error)));
+        }
 
-    if (read_error == asio::error::timed_out) {
-        return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::Timeout, "Receive timed out."));
-    }
-    if (read_error) {
-        return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::NetworkError, asio_error_message("receive_with_timeout", read_error)));
+        asio::error_code error;
+        const auto count = socket_->read_some(asio::buffer(output.data() + received, output.size() - received), error);
+        if (error == asio::error::would_block || error == asio::error::try_again) continue;
+        if (error) {
+            return Result<std::vector<std::uint8_t>>::failure(
+                make_error(ErrorCode::NetworkError, asio_error_message("receive_with_timeout", error)));
+        }
+        if (count == 0) {
+            return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::NetworkError, "Peer closed the connection."));
+        }
+        received += count;
     }
     return Result<std::vector<std::uint8_t>>::success(std::move(output));
 }
 
 void TcpSocket::close()
 {
+    std::scoped_lock operation_lock(socket_operation_mutex_);
     if (!socket_) {
         return;
     }
@@ -173,6 +364,14 @@ void TcpSocket::close()
 bool TcpSocket::valid() const
 {
     return socket_ && socket_->is_open();
+}
+
+std::string TcpSocket::peer_address() const
+{
+    asio::error_code error;
+    if (!valid()) return {};
+    auto endpoint = socket_->remote_endpoint(error);
+    return error ? std::string {} : endpoint.address().to_string();
 }
 
 Result<void> TcpTransmitterServer::start(std::uint16_t port, ClientHandler handler)

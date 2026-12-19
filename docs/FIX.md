@@ -25,7 +25,7 @@ This file contains code-only findings from the documentation audit. The document
 - **Priority:** P3 — prevent documentation drift.
 - **Locations:** `tests/main.cpp` and a minimal Qt-enabled test seam if GUI construction is made testable.
 - **Problem:** Existing tests already cover CLI AudioMode/VolumeMode parsing and usage errors, simultaneous controller state precedence, startup-config parsing, and local-mute/System-VolumeMode exclusivity. They do not construct `MainWindow`, verify widget text/visibility/alignment, or cover the field names emitted by `diagnostics_text()`.
-- **Requested implementation:** Add one focused GUI contract check for the four-tab layout, exact Start/Stop/Connect/Disconnect labels, primary button object names/icons, unique form labels, and diagnostics field names. Avoid screenshot frameworks and broad GUI fixtures.
+- **Requested implementation:** Add one focused GUI contract check for the five-tab layout, exact Start/Stop/Connect/Disconnect labels, primary button object names/icons, unique form labels, and diagnostics field names. Avoid screenshot frameworks and broad GUI fixtures.
 - **Acceptance criteria:** The check fails if the GUI reintroduces duplicate labels, truncation-prone action sizing, incorrect action states, or diagnostic-key drift.
 
 ## Audit notes

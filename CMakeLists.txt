@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(ShareAudioLite
-    VERSION 1.2.0
+    VERSION 1.6.0
     DESCRIPTION "Cross-platform low-latency LAN audio transmitter and receiver"
     LANGUAGES CXX
 )
@@ -28,14 +28,20 @@ add_library(shareaudio_core
     src/app/StartupConfig.cpp
     src/audio/AudioAbstractions.cpp
     src/audio/MiniaudioBackend.cpp
+    src/audio/PcmRateBuffer.cpp
+    src/audio/PcmTransition.cpp
+    src/audio/SourceClockEstimator.cpp
     src/audio/AudioPipeline.cpp
     src/codec/OpusCodec.cpp
     src/network/LoopbackTest.cpp
     src/network/PcmBroadcastServer.cpp
     src/network/TcpSocket.cpp
+    src/network/UdpAudioServer.cpp
+    src/network/UdpAudioClient.cpp
     src/platform/LocalIp.cpp
     src/platform/SystemVolume.cpp
     src/protocol/JitterBuffer.cpp
+    src/protocol/AdaptiveUdpJitter.cpp
     src/protocol/PcmChunker.cpp
     src/protocol/Protocol.cpp
     src/storage/RecentDevices.cpp
@@ -66,7 +72,7 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(shareaudio_core PUBLIC ws2_32 mswsock ole32 uuid winmm avrt)
+    target_link_libraries(shareaudio_core PUBLIC ws2_32 mswsock ole32 uuid winmm avrt bcrypt)
     # Core imports standard libraries and networking on Windows
 else()
     target_link_libraries(shareaudio_core PUBLIC dl m)
@@ -115,10 +121,12 @@ if(SHAREAUDIO_ENABLE_DESKTOP_UI)
         src/gui/main.cpp
         src/gui/MainWindow.cpp
         src/gui/Theme.cpp
+        third_party/nayuki-qrcodegen/qrcodegen.cpp
         resources.qrc
         resources.rc
     )
     set_target_properties(shareaudio_gui PROPERTIES AUTORCC ON)
+    target_include_directories(shareaudio_gui PRIVATE third_party/nayuki-qrcodegen)
     target_link_libraries(shareaudio_gui PRIVATE shareaudio_core Qt6::Widgets)
     if(MINGW)
         target_link_options(shareaudio_gui PRIVATE -static-libgcc -static-libstdc++)
@@ -133,12 +141,18 @@ if(SHAREAUDIO_ENABLE_TESTS)
     enable_testing()
     add_executable(shareaudio_tests
         tests/main.cpp
+        third_party/nayuki-qrcodegen/qrcodegen.cpp
     )
+    target_include_directories(shareaudio_tests PRIVATE third_party/nayuki-qrcodegen)
     target_link_libraries(shareaudio_tests PRIVATE shareaudio_core)
+    add_executable(shareaudio_udp_peer tests/udp_peer.cpp)
+    target_link_libraries(shareaudio_udp_peer PRIVATE shareaudio_core)
     if(WIN32 AND MINGW)
         target_link_options(shareaudio_tests PRIVATE -static-libgcc -static-libstdc++ -static)
+        target_link_options(shareaudio_udp_peer PRIVATE -static-libgcc -static-libstdc++ -static)
     endif()
     add_test(NAME shareaudio_tests COMMAND shareaudio_tests)
+    set_tests_properties(shareaudio_tests PROPERTIES TIMEOUT 55)
 endif()
 
 # Install rules for portable release packaging

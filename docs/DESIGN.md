@@ -1,4 +1,6 @@
-# ShareAudioPC Current GUI Design Contract
+# ShareAudioPC GUI Design
+
+The workspace uses five tabs: Home, Server, Client, Settings, and Logs. Home includes synchronized transmitter IP and session actions; Settings contains network and device information; Logs contains metrics and diagnostics. Server and Client use centered controls.
 
 Create a modern, elegant, desktop-first concept design for **ShareAudioPC**, a native Windows/Linux LAN audio sharing application. This is an operational tool, not a marketing website. The first viewport must be the usable application workspace.
 
@@ -13,21 +15,21 @@ ShareAudioPC can run two independent local-network audio sessions at the same ti
 
 Both functions may be active simultaneously. This is not a relay application and no echo cancellation exists. The design should make the independent states of Sharing and Receiver visually unambiguous.
 
-The default TCP port is **33777**. The application uses English labels and controls.
+The default TCP and UDP port is **33777**. The application uses English labels and controls.
 
 ## Single-Mode Tabbed Workspace
 
-The GUI is one resizable desktop workspace with no presentation modes and no mode-switching control. Every tab shares the same global **Connection Status** strip, tab bar, and persistent footer. The initial tab is **Home**. The tab bar contains **Home**, **Server**, **Client**, and **Extra**.
+The GUI is one resizable desktop workspace with no presentation modes and no mode-switching control. Every tab shares the same global **Connection Status** strip, tab bar, and persistent footer. The initial tab is **Home**. The tab bar contains **Home**, **Server**, **Client**, **Settings**, and **Logs**.
 
 The window defaults to `1100x760`, has a minimum size of `1000x640`, and remains resizable. The layout must remain readable at laptop resolutions such as `1366x768` and at `1920x1080`.
 
 The global window structure is:
 
 1. **Connection Status** strip with `State`, `Local IP`, `Port`, `Receiver`, and inline `Msg`.
-2. Tab bar containing **Home**, **Server**, **Client**, and **Extra**.
+2. Tab bar containing **Home**, **Server**, **Client**, **Settings**, and **Logs**.
 3. Persistent footer with application version, theme control, **Minimize to tray**, and `Help`.
 
-The status captions and values are paired immediately beside each other with consistent spacing. The `Msg` value is shown only when `last_error` exists; it must not compress the other status fields or replace the session state. The status strip and footer remain visible on every tab.
+The status captions and values are paired immediately beside each other with consistent spacing. The `Msg` caption and value are shown only when `last_error` exists; it must not compress the other status fields or replace the session state. The status strip and footer remain visible on every tab.
 
 **Home** is the initial tab and contains exactly two grouped independent toggle controls:
 
@@ -36,17 +38,13 @@ The status captions and values are paired immediately beside each other with con
 
 Both action buttons remain available at the same time, including when both sessions are active. Starting or stopping one service must not hide, disable, or replace the other service's control.
 
-**Server** is the transmitter configuration tab. **Client** is the receiver configuration tab. **Extra** is one scrollable page with exactly three visual groups:
+**Server** contains AudioMode, capture device, connected clients, current system volume, Windows volume options, Start/Stop and Share. Share is enabled during transmission and offers Copy URL or Show QR Code after a local IP is selected. **Client** contains the synchronized transmitter IP, recent hosts, playback device, detected stream mode, and Connect/Disconnect. **Settings** is a scrollable page with General, Network, and Devices groups. **Logs** contains session statistics, the system event log, Copy Diagnostics, and Help Guide.
 
-- **General:** application name, version, default port, plus `Network & Hardware` and `Diagnostics & Help` subsections.
-- **Client:** complex receiver settings including `Audio Speaker`, device lists, and detected `Stream Mode`, showing `-` before metadata is available.
-- **Server:** complex transmitter settings including `AudioMode`, `Audio Device`, connected `Clients`, current system-volume percentage, informational disabled volume slider, and Windows-only `Follow system volume` and `Mute local audio`.
-
-The `AudioMode` selector has exactly `Balanced (Recommended)`, `Fast (Low Latency)`, and `Efficient (Low Data)`. The `Network & Hardware` subsection provides local IPs, refresh and copy actions, recent hosts, capture sources, playback outputs, and device refresh. The `Diagnostics & Help` subsection provides live metrics, the event log, diagnostics copy, and help. Each value has one authoritative form label; no duplicate summary labels may be added over `AudioMode`, `Audio Device`, or `Audio Speaker`.
+The `AudioMode` selector has exactly `Balanced`, `Fast (Recommended)`, and `Efficient (Low Data)`. Settings provides local IPs, refresh and copy actions, capture sources, playback outputs, and device refresh. Client provides recent hosts. Logs provides live metrics, the event log, diagnostics copy, and help. Each value has one authoritative form label; no duplicate summary labels may be added over `AudioMode`, `Audio Device`, or `Audio Speaker`.
 
 Controls must be disabled only according to the session they affect:
 
-- While Sharing is active, disable AudioMode and capture device controls; `Follow system volume` and `Mute local audio` remain usable, and Receiver controls remain usable.
+- While Sharing is active, AudioMode remains selectable and capture device selection is disabled; `Follow system volume`, `Mute local audio`, and Receiver controls remain usable.
 - While Receiver is connecting or listening, disable the transmitter host field and playback device selector; Sharing controls remain usable.
 - Start/Stop and Connect/Disconnect remain independent toggle actions.
 
@@ -63,9 +61,10 @@ The following inventory is the minimum functional surface expected in the design
 | Diagnostics & Help | Bytes Sent, Packets Produced, Packets Dropped, Bytes Received, Bytes Played, Jitter Buffer Bytes, Playback Underruns, event log, `Copy Diagnostics to Clipboard`, `Help Guide` |
 | General | Application name, version, and default port |
 | Home | Grouped Server `Start` / `Stop` and Client `Connect` / `Disconnect` controls |
-| Server | Transmitter configuration and controls |
+| Server | Transmitter configuration and controls; active-session URL copy and QR Code |
 | Client | Receiver configuration and controls |
-| Extra | One scrollable page with General, Client, and Server visual groups; Network & Hardware and Diagnostics & Help are subsections of General |
+| Settings | Scrollable General, Network, and Devices groups |
+| Logs | Session statistics, system event log, diagnostics copy, and help |
 | Footer | `Minimize to tray`, application version, `Dark Theme` / `Light Theme`, and `Help` |
 | System tray | `Show Window` / `Hide Window`, checkable `Minimize to tray`, `Exit` |
 
@@ -74,7 +73,7 @@ The design must include visual states for every toggle action:
 - `Start` and `Connect` when idle;
 - `Stop` and `Disconnect` when active;
 - connecting state for Receiver;
-- disabled device and AudioMode controls while their session is active;
+- disabled device controls while their session is active, with AudioMode available while sharing;
 - system tray hidden state and restored window state;
 - unavailable device, invalid configuration, refused connection, timeout, and self-connection error.
 
@@ -101,25 +100,24 @@ Design the following as one coherent desktop application:
 
 2. **Server tab**
    - Transmitter configuration and controls.
-   - AudioMode, capture device, connected clients, system-volume controls, and diagnostics-related transmitter values.
+   - AudioMode, capture device, connected clients, system-volume controls, and active sharing URL/QR Code.
 
 3. **Client tab**
    - Receiver configuration and controls.
    - Transmitter host, playback device, detected stream mode, and receiver actions.
 
-4. **Extra tab**
-   - One scrollable page with exactly three visual groups: General, Client, and Server.
-   - Put all configuration, device, mode, network, diagnostics, and help controls in these groups; do not duplicate the Home actions.
-   - Show that device and AudioMode controls become unavailable only for the active session they affect, while the other independent session remains controllable.
+4. **Settings tab**
+   - Scrollable General, Network, and Devices groups.
+   - Show application details, local IPs, capture sources and playback outputs.
 
-5. **Network & Hardware subsection**
+5. **Network and Devices groups in Settings**
    - Local IP address list with refresh and copy-selected-IP actions.
-   - Recent transmitter hosts; selecting one should make it easy to reuse in the Receiver host field.
+   - Recent transmitter hosts are selected in Client and update the synchronized host field.
    - Capture source list and playback output list.
    - Refresh devices action.
    - Present device lists for scanning, not as decorative cards.
 
-6. **Diagnostics & Help subsection**
+6. **Logs tab**
    - Live transmission and reception metrics:
      - bytes sent and received;
      - packets produced and dropped;
@@ -187,8 +185,8 @@ Produce a conceptual design package containing:
 1. A primary Home tab screen.
 2. A Server tab screen.
 3. A Client tab screen.
-4. An Extra tab screen with General, Client, and Server groups.
-5. Network & Hardware and Diagnostics & Help subsection states.
+4. A Settings tab with General, Network, and Devices groups.
+5. A Logs tab with session metrics and system event log.
 6. A tray-menu / hidden-to-tray state.
 7. Key state variations for idle, sharing, connecting, listening, sharing + listening, and connection error.
 8. A component inventory for status indicators, session controls, AudioMode selector, device selectors, metric rows, log rows, checkboxes, and tray controls.

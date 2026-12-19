@@ -33,7 +33,7 @@ MODE=server
 # - 'balanced': standard configuration (2048 bytes packets).
 # - 'fast': low-latency configuration (1024 bytes packets).
 # - 'efficient': Opus compressed mode for lower network usage.
-AUDIO_MODE=balanced
+AUDIO_MODE=fast
 
 # VOLUME_MODE (full | system)
 # full keeps the captured signal unchanged.

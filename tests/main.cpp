@@ -3,26 +3,36 @@
 #include "app/SessionController.h"
 #include "audio/AudioAbstractions.h"
 #include "audio/AudioPipeline.h"
+#include "audio/PcmRateBuffer.h"
+#include "audio/PcmTransition.h"
+#include "audio/SourceClockEstimator.h"
 #include "codec/OpusCodec.h"
 #include "network/LoopbackTest.h"
 #include "network/PcmBroadcastServer.h"
+#include "network/UdpAudioServer.h"
+#include "network/UdpAudioClient.h"
 #include "platform/LocalIp.h"
 #include "platform/SystemVolume.h"
 #include "protocol/JitterBuffer.h"
+#include "protocol/AdaptiveUdpJitter.h"
 #include "protocol/PcmChunker.h"
 #include "protocol/HttpChunkSize.h"
 #include "protocol/Protocol.h"
+#include "qrcodegen.hpp"
 #include "storage/RecentDevices.h"
 #include "app/SingleInstance.h"
 #include "app/StartupConfig.h"
 #include "ui/ConsoleUi.h"
 
 #include <filesystem>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <chrono>
+#include <atomic>
+#include <array>
 #include <vector>
 #include <cmath>
 #include <cstring>
@@ -59,6 +69,49 @@ std::vector<std::uint8_t> constant_stereo_pcm(std::size_t frame_count, std::int1
 
 void test_config()
 {
+    shareaudio::UdpAudioPacket udp;
+    udp.session_id = 0x0102030405060708ULL;
+    udp.sequence = 0xFFFFFFFFU;
+    udp.timestamp = 123;
+    udp.frame_count = 1;
+    udp.payload = {1, 2, 3, 4};
+    auto wire = shareaudio::UdpAudioProtocol::encode(udp);
+    expect(wire.ok(), "UDP audio packet encodes");
+    if (wire.ok()) {
+        const std::vector<std::uint8_t> expected {'S', 'A', 'U', '1', 1, 1, 1, 0,
+            1, 2, 3, 4, 5, 6, 7, 8, 255, 255, 255, 255, 0, 0, 0, 123, 0, 4, 0, 1, 1, 2, 3, 4};
+        expect(wire.value() == expected, "UDP packet matches shared test vector");
+        auto parsed = shareaudio::UdpAudioProtocol::decode(wire.value());
+        expect(parsed.ok() && parsed.value().session_id == udp.session_id && parsed.value().sequence == udp.sequence
+            && parsed.value().timestamp == udp.timestamp && parsed.value().payload == udp.payload, "UDP packet round trip");
+        auto truncated = wire.value();
+        truncated.pop_back();
+        expect(!shareaudio::UdpAudioProtocol::decode(truncated).ok(), "truncated UDP packet rejected");
+        auto bad_flags = wire.value();
+        bad_flags[7] = 1;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_flags).ok(), "unknown UDP packet flags rejected");
+        auto bad_magic = wire.value();
+        bad_magic[0] = 0;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_magic).ok(), "invalid UDP packet magic rejected");
+        auto bad_version = wire.value();
+        bad_version[4] = 2;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_version).ok(), "unsupported UDP packet version rejected");
+        auto bad_type = wire.value();
+        bad_type[5] = 2;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_type).ok(), "non-audio UDP packet rejected by audio decoder");
+        auto bad_codec = wire.value();
+        bad_codec[6] = 3;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_codec).ok(), "unsupported UDP codec rejected");
+        auto bad_size = wire.value();
+        bad_size[25] = 3;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_size).ok(), "UDP payload length mismatch rejected");
+        auto bad_frames = wire.value();
+        bad_frames[27] = 2;
+        expect(!shareaudio::UdpAudioProtocol::decode(bad_frames).ok(), "UDP PCM frame mismatch rejected");
+        auto oversized = wire.value();
+        oversized.resize(shareaudio::UdpAudioProtocol::max_datagram_size + 1);
+        expect(!shareaudio::UdpAudioProtocol::decode(oversized).ok(), "oversized UDP datagram rejected");
+    }
     shareaudio::AppConfig config;
     expect(shareaudio::validate(config).ok(), "default config is valid");
     expect(shareaudio::Defaults::tcp_port == 33777, "default TCP port is 33777");
@@ -66,6 +119,7 @@ void test_config()
     expect(config.receiver.port == shareaudio::Defaults::tcp_port, "default receiver port uses default TCP port");
     expect(config.audio.bytes_per_frame() == 4, "stereo s16 frame is 4 bytes");
     expect(config.transmitter.volume_mode == shareaudio::VolumeMode::Full, "default VolumeMode is full");
+    expect(config.transmitter.mode == shareaudio::AudioMode::Fast, "default transmitter mode is fast");
     expect(shareaudio::packet_size_for_mode(shareaudio::AudioMode::Balanced) == 2048, "balanced packet size");
     expect(shareaudio::packet_size_for_mode(shareaudio::AudioMode::Fast) == 1024, "fast packet size");
     expect(shareaudio::packet_size_for_mode(shareaudio::AudioMode::Efficient) == 0, "efficient is not a raw PCM packet mode");
@@ -136,8 +190,397 @@ void test_config()
     std::filesystem::remove(custom_port_path);
 }
 
+void test_udp_audio_loopback(shareaudio::AudioMode mode, std::uint16_t port)
+{
+    shareaudio::PcmBroadcastServer server;
+    auto started = server.start(port, mode);
+    expect(started.ok(), "UDP loopback server starts in selected mode");
+    if (!started.ok()) return;
+    const auto codec = mode == shareaudio::AudioMode::Efficient
+        ? shareaudio::StreamCodec::Opus : shareaudio::StreamCodec::PcmS16Le;
+    auto client = shareaudio::UdpAudioClient::connect("127.0.0.1", port, codec);
+    expect(static_cast<bool>(client), "UDP session negotiated in selected mode");
+    if (client) {
+        std::vector<std::uint8_t> pcm;
+        std::size_t expected_frames = 0;
+        if (codec == shareaudio::StreamCodec::Opus) {
+#if SHAREAUDIO_HAS_LIBOPUS
+            shareaudio::AudioFormat format;
+            shareaudio::OpusEncoder encoder;
+            const auto initialized = encoder.initialize(format, shareaudio::Defaults::opus_bitrate_bps);
+            expect(initialized.ok(), "Efficient UDP Opus encoder initializes");
+            if (!initialized.ok()) { client->close(); server.stop(); return; }
+            std::vector<std::uint8_t> source(shareaudio::Defaults::opus_pcm_frame_bytes, 0);
+            auto encoded = encoder.encode(source);
+            expect(encoded.ok(), "Efficient UDP Opus frame encodes");
+            if (!encoded.ok()) { client->close(); server.stop(); return; }
+            auto framed = shareaudio::ProtocolWriter::make_opus_packet(encoded.value());
+            expect(framed.ok(), "Efficient UDP Opus frame is SAL1 framed");
+            if (!framed.ok()) { client->close(); server.stop(); return; }
+            server.broadcast(framed.value());
+            expected_frames = shareaudio::Defaults::opus_frame_size_samples;
+#else
+            client->close(); server.stop(); return;
+#endif
+        } else {
+            pcm.resize(2048);
+            for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::uint8_t>(i & 255);
+            server.broadcast(pcm);
+            expected_frames = 256;
+        }
+        std::vector<shareaudio::UdpAudioPacket> received;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (received.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+            auto packet = client->receive();
+            if (!packet.ok()) break;
+            if (packet.value()) received.push_back(std::move(*packet.value()));
+            else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        const auto expected_packets = codec == shareaudio::StreamCodec::Opus ? 1U : 2U;
+        expect(received.size() == expected_packets, "UDP packet count matches selected mode");
+        if (received.size() == expected_packets) {
+            expect(received[0].frame_count == expected_frames, "UDP frame count matches selected mode");
+            if (received.size() > 1) expect(received[1].frame_count == expected_frames, "second UDP PCM frame count");
+            if (received.size() > 1) expect(received[1].sequence == received[0].sequence + 1 && received[1].timestamp == received[0].timestamp + expected_frames,
+                "UDP sequence and timestamps advance");
+            if (codec == shareaudio::StreamCodec::PcmS16Le) {
+                std::vector<std::uint8_t> decoded = received[0].payload;
+                decoded.insert(decoded.end(), received[1].payload.begin(), received[1].payload.end());
+                expect(decoded == pcm, "UDP PCM payload survives loopback");
+            } else expect(!received[0].payload.empty(), "UDP Opus payload survives loopback");
+        }
+        client->close();
+    }
+    server.stop();
+}
+
+void test_udp_registration_security()
+{
+    using Udp = asio::ip::udp;
+    constexpr std::uint16_t port = 39098;
+    shareaudio::UdpAudioServer server;
+    expect(server.start(port), "UDP registration server starts");
+    if (!server.running()) return;
+    const auto credentials = server.add_session("127.0.0.1");
+    expect(credentials.has_value(), "UDP session credentials are created");
+    if (!credentials) {
+        server.stop();
+        return;
+    }
+
+    std::array<std::uint8_t, 32> registration {'S', 'A', 'U', '1', 1, 2, 0, 0};
+    for (std::size_t i = 0; i < 8; ++i)
+        registration[8 + i] = static_cast<std::uint8_t>(credentials->id >> (56U - 8U * i));
+    std::copy(credentials->token.begin(), credentials->token.end(), registration.begin() + 16);
+    const Udp::endpoint server_endpoint(asio::ip::make_address_v4("127.0.0.1"), port);
+
+    auto io = std::make_unique<asio::io_context>();
+    const auto make_client = [&](const std::string& address) {
+        auto socket = std::make_unique<Udp::socket>(*io);
+        asio::error_code error;
+        socket->open(Udp::v4(), error);
+        if (!error) socket->bind({asio::ip::make_address_v4(address), 0}, error);
+        if (!error) socket->non_blocking(true, error);
+        return socket;
+    };
+    const auto exchange = [&](Udp::socket& socket, std::span<const std::uint8_t> message) {
+        asio::error_code error;
+        socket.send_to(asio::buffer(message), server_endpoint, 0, error);
+        if (error) return std::vector<std::uint8_t> {};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        std::array<std::uint8_t, 64> response {};
+        while (std::chrono::steady_clock::now() < deadline) {
+            Udp::endpoint peer;
+            const auto size = socket.receive_from(asio::buffer(response), peer, 0, error);
+            if (!error) return std::vector<std::uint8_t>(response.begin(), response.begin() + size);
+            if (error != asio::error::would_block && error != asio::error::try_again) return std::vector<std::uint8_t> {};
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::vector<std::uint8_t> {};
+    };
+
+    auto valid_client = make_client("127.0.0.1");
+    const auto acknowledgment = exchange(*valid_client, registration);
+    expect(acknowledgment.size() == 24 && acknowledgment[5] == 3, "valid UDP endpoint registers");
+    expect(exchange(*valid_client, registration).size() == 24, "pinned UDP endpoint can repeat its heartbeat");
+    expect(exchange(*valid_client, std::span<const std::uint8_t>(registration.data(), registration.size() - 1)).empty(),
+        "UDP server rejects a truncated registration");
+    std::array<std::uint8_t, 33> oversized_registration {};
+    std::copy(registration.begin(), registration.end(), oversized_registration.begin());
+    expect(exchange(*valid_client, oversized_registration).empty(), "UDP server rejects an oversized registration");
+    auto malformed_registration = registration;
+    malformed_registration[7] = 1;
+    expect(exchange(*valid_client, malformed_registration).empty(), "UDP server rejects malformed registration flags");
+    auto invalid_token = registration;
+    invalid_token[16] ^= 1;
+    expect(exchange(*valid_client, invalid_token).empty(), "UDP server rejects an invalid session token");
+    auto wrong_address = make_client("127.0.0.2");
+    expect(exchange(*wrong_address, registration).empty(), "UDP server rejects a different peer address");
+    auto second_endpoint = make_client("127.0.0.1");
+    expect(exchange(*second_endpoint, registration).empty(), "UDP session rejects a second source endpoint");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    expect(!server.session_alive(credentials->id), "UDP session expires without a heartbeat");
+    expect(exchange(*valid_client, registration).empty(), "expired UDP registration cannot renew a stale session");
+    server.stop();
+}
+
+void test_adaptive_udp_jitter()
+{
+    using namespace std::chrono_literals;
+    using Clock = shareaudio::AdaptiveUdpJitter::Clock;
+    shareaudio::AdaptiveUdpJitter jitter(shareaudio::AudioMode::Fast);
+    const auto start = Clock::time_point {};
+    auto packet = [](std::uint32_t sequence, std::uint32_t timestamp, std::uint8_t value) {
+        return shareaudio::UdpAudioPacket { shareaudio::StreamCodec::PcmS16Le, 1, sequence, timestamp, 256,
+            std::vector<std::uint8_t>(1024, value) };
+    };
+    jitter.push(packet(0xFFFFFFFEU, 0, 1), start);
+    expect(!jitter.pop(start + 5ms), "UDP jitter primes before playout");
+    auto first = jitter.pop(start + 6ms);
+    jitter.push(packet(0, 512, 3), start + 10ms);
+    jitter.push(packet(0xFFFFFFFFU, 256, 2), start + 11ms);
+    auto second = jitter.pop(start + 12ms);
+    auto third = jitter.pop(start + 18ms);
+    expect(first && !first->concealed && first->payload[0] == 1, "UDP jitter plays first packet");
+    expect(second && !second->concealed && second->payload[0] == 2, "UDP jitter reorders wrapped sequence");
+    expect(third && !third->concealed && third->payload[0] == 3, "UDP jitter plays wrapped packet");
+    jitter.push(packet(0xFFFFFFFFU, 256, 2), start + 19ms);
+    expect(jitter.dropped_packets() == 1, "UDP jitter rejects late packets");
+    jitter.push(packet(2, 1024, 5), start + 21ms);
+    auto concealed = jitter.pop(start + 29ms);
+    expect(concealed && concealed->concealed && concealed->frames == 256, "UDP jitter conceals missing packet");
+    auto last = jitter.pop(start + 31ms);
+    expect(last && !last->concealed && last->payload[0] == 5, "UDP jitter resumes after loss");
+
+    shareaudio::AdaptiveUdpJitter burst(shareaudio::AudioMode::Fast);
+    burst.push(packet(0, 0, 0), start);
+    (void)burst.pop(start + 6ms);
+    for (std::uint32_t i = 1; i <= 50; ++i) burst.push(packet(i, i * 256, static_cast<std::uint8_t>(i)), start + 306ms);
+    auto current = burst.pop(start + 322ms);
+    expect(current && !current->concealed && current->payload[0] >= 46,
+        "UDP jitter discards old audio after a burst");
+
+    shareaudio::AdaptiveUdpJitter clock(shareaudio::AudioMode::Fast);
+    for (std::uint32_t i = 0; i < 900; ++i) {
+        auto arrival = start + std::chrono::nanoseconds(static_cast<std::int64_t>(
+            static_cast<double>(i) * 256.0 * 1000000000.0 / (48000.0 * 1.0005)));
+        clock.push(packet(i, i * 256, 1), arrival);
+        (void)clock.pop(arrival);
+    }
+    expect(clock.clock_ratio() > 1.0 && clock.clock_ratio() < 1.005, "UDP jitter estimates source clock drift");
+    for (const int ppm : {-500, -100, 100, 500}) {
+        const double source_rate = 1.0 + static_cast<double>(ppm) / 1000000.0;
+        shareaudio::AdaptiveUdpJitter long_run(shareaudio::AudioMode::Efficient);
+        for (std::uint32_t i = 0; i <= 180000; ++i) {
+            const auto now = start + std::chrono::nanoseconds(static_cast<std::int64_t>(
+                static_cast<double>(i) * 960.0 * 1000000000.0 / (48000.0 * source_rate)));
+            shareaudio::UdpAudioPacket frame { shareaudio::StreamCodec::Opus, 1, i, i * 960, 960, {1} };
+            long_run.push(std::move(frame), now);
+            while (long_run.pop(now)) {}
+        }
+        expect(std::abs(long_run.clock_ratio() - source_rate) < 0.00002, "UDP clock stays accurate over a simulated hour");
+        expect(long_run.pending_packets() <= 4, "UDP jitter stays bounded over a simulated hour");
+    }
+
+    for (const auto mode : {shareaudio::AudioMode::Fast, shareaudio::AudioMode::Balanced,
+                            shareaudio::AudioMode::Efficient}) {
+        const bool opus = mode == shareaudio::AudioMode::Efficient;
+        const std::uint16_t frames = opus ? 960 : 256;
+        const auto codec = opus ? shareaudio::StreamCodec::Opus : shareaudio::StreamCodec::PcmS16Le;
+        const auto packet_duration = std::chrono::nanoseconds(static_cast<std::int64_t>(frames) * 1000000000LL / 48000);
+        const auto minimum_target = mode == shareaudio::AudioMode::Fast ? 5333us
+            : mode == shareaudio::AudioMode::Balanced ? 10667us : 20ms;
+        const auto maximum_target = mode == shareaudio::AudioMode::Fast ? 15ms
+            : mode == shareaudio::AudioMode::Balanced ? 25ms : 40ms;
+        const auto payload_size = opus ? 2U : static_cast<std::size_t>(frames) * 4U;
+        for (const int jitter_ms : {5, 20, 50}) {
+            for (const int loss_percent : {1, 5, 10}) {
+                struct Event { std::chrono::nanoseconds arrival; std::uint32_t sequence; };
+                std::vector<Event> events;
+                for (std::uint32_t i = 0; i < 500; ++i) {
+                    if ((i * 37U) % 100U < static_cast<unsigned>(loss_percent)) continue;
+                    const auto delay = static_cast<int>((i * 53U) % static_cast<unsigned>(jitter_ms * 2 + 1));
+                    events.push_back({packet_duration * i + std::chrono::milliseconds(delay), i});
+                }
+                std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) { return a.arrival < b.arrival; });
+                shareaudio::AdaptiveUdpJitter simulation(mode);
+                std::size_t position = 0;
+                std::size_t delivered = 0;
+                int previous = -1;
+                bool monotonic = true;
+                const auto end = events.back().arrival + 150ms;
+                for (auto elapsed = 0ns; elapsed <= end; elapsed += 1ms) {
+                    while (position < events.size() && events[position].arrival <= elapsed) {
+                        const auto seq = events[position].sequence;
+                        std::vector<std::uint8_t> payload(payload_size);
+                        payload[0] = static_cast<std::uint8_t>(seq >> 8U);
+                        payload[1] = static_cast<std::uint8_t>(seq);
+                        shareaudio::UdpAudioPacket value { codec, 1, seq, seq * frames, frames, std::move(payload) };
+                        simulation.push(std::move(value), start + events[position].arrival);
+                        ++position;
+                    }
+                    while (auto frame = simulation.pop(start + elapsed)) {
+                        if (!frame->concealed) {
+                            const int seq = (static_cast<int>(frame->payload[0]) << 8) | frame->payload[1];
+                            if (seq <= previous) monotonic = false;
+                            previous = seq;
+                            ++delivered;
+                        }
+                    }
+                    expect(simulation.pending_packets() <= 64, "simulated UDP jitter remains bounded");
+                }
+                const auto minimum_delivered = jitter_ms >= 50 && !opus ? 100U : jitter_ms >= 20 ? 200U : 250U;
+                expect(monotonic && delivered > minimum_delivered, "UDP jitter handles deterministic loss and reordering in every mode "
+                    + std::to_string(static_cast<int>(mode)) + "/" + std::to_string(jitter_ms) + "/"
+                    + std::to_string(loss_percent) + " delivered=" + std::to_string(delivered));
+                expect(simulation.target_delay() >= minimum_target && simulation.target_delay() <= maximum_target,
+                    "UDP jitter target stays within its mode range");
+                const auto resume = start + end + 300ms;
+                std::vector<std::uint8_t> payload(payload_size, 1);
+                shareaudio::UdpAudioPacket resumed { codec, 1, 500, 500U * frames, frames, std::move(payload) };
+                simulation.push(std::move(resumed), resume);
+                expect(simulation.pop(resume + 50ms).has_value(), "UDP jitter recovers after a 300 ms pause in every mode");
+            }
+        }
+    }
+
+    for (const auto mode : {shareaudio::AudioMode::Fast, shareaudio::AudioMode::Balanced,
+                            shareaudio::AudioMode::Efficient}) {
+        const bool opus = mode == shareaudio::AudioMode::Efficient;
+        const std::uint16_t frames = opus ? 960 : 256;
+        const auto codec = opus ? shareaudio::StreamCodec::Opus : shareaudio::StreamCodec::PcmS16Le;
+        const auto frame_duration = std::chrono::nanoseconds(static_cast<std::int64_t>(frames) * 1000000000LL / 48000);
+        auto make_frame = [=](std::uint32_t sequence, std::uint8_t value) {
+            return shareaudio::UdpAudioPacket { codec, 1, sequence, sequence * frames, frames,
+                std::vector<std::uint8_t>(opus ? 8 : frames * 4, value) };
+        };
+        const auto playout_delay = mode == shareaudio::AudioMode::Fast ? 11ms
+            : mode == shareaudio::AudioMode::Balanced ? 21ms : 40ms;
+
+        shareaudio::AdaptiveUdpJitter wrapped(mode);
+        const std::uint32_t timestamp_start = 0xFFFFFFFFU - frames / 2U + 1U;
+        wrapped.push({ codec, 1, 0xFFFFFFFEU, timestamp_start, frames, std::vector<std::uint8_t>(opus ? 8 : frames * 4, 1) }, start);
+        wrapped.push({ codec, 1, 0U, timestamp_start + 2U * frames, frames, std::vector<std::uint8_t>(opus ? 8 : frames * 4, 3) }, start + 1ms);
+        wrapped.push({ codec, 1, 0xFFFFFFFFU, timestamp_start + frames, frames, std::vector<std::uint8_t>(opus ? 8 : frames * 4, 2) }, start + 1ms);
+        const auto first_playout = start + wrapped.target_delay() + 2ms;
+        const auto wrapped_first = wrapped.pop(first_playout);
+        const auto wrapped_second = wrapped.pop(first_playout + frame_duration);
+        const auto wrapped_third = wrapped.pop(first_playout + 2 * frame_duration);
+        expect(wrapped_first && wrapped_first->payload.front() == 1
+                && wrapped_second && wrapped_second->payload.front() == 2
+                && wrapped_third && wrapped_third->payload.front() == 3,
+            "UDP jitter wraps sequence and timestamp in every mode");
+
+        shareaudio::AdaptiveUdpJitter stale_burst(mode);
+        stale_burst.push(make_frame(0, 0), start);
+        (void)stale_burst.pop(start + stale_burst.target_delay() + 2ms);
+        const auto burst_arrival = start + 306ms;
+        for (std::uint32_t sequence = 1; sequence <= 50; ++sequence) {
+            stale_burst.push(make_frame(sequence, static_cast<std::uint8_t>(sequence)), burst_arrival);
+        }
+        const auto latest = stale_burst.pop(burst_arrival + 200ms);
+        expect(latest && latest->payload.front() >= 46 && stale_burst.pending_packets() <= 1,
+            "UDP jitter discards a stale burst in every mode");
+
+        shareaudio::AdaptiveUdpJitter duplicates(mode);
+        auto original = make_frame(10, 10);
+        duplicates.push(original, start);
+        auto delivered = duplicates.pop(start + playout_delay);
+        duplicates.push(original, start + playout_delay + 1ns);
+        expect(delivered && !delivered->concealed && delivered->payload.front() == 10
+                && !duplicates.pop(start + playout_delay + 100ms)
+                && duplicates.dropped_packets() == 1,
+            "UDP jitter drops duplicate packets in every mode");
+
+        for (const int gap_ms : {100, 300, 1000}) {
+            shareaudio::AdaptiveUdpJitter recovery(mode);
+            recovery.push(make_frame(100, 1), start);
+            (void)recovery.pop(start + playout_delay);
+            const auto gap_packets = static_cast<std::uint32_t>(gap_ms * 48000 / (frames * 1000));
+            const auto sequence = 101U + gap_packets;
+            const auto resumed_at = start + std::chrono::milliseconds(gap_ms + 20);
+            recovery.push(make_frame(sequence, 2), resumed_at);
+            auto resumed = recovery.pop(resumed_at + 100ms);
+            expect(resumed && !resumed->concealed && resumed->payload.front() == 2,
+                "UDP jitter resumes after 100/300/1000 ms interruption in every mode");
+            expect(recovery.pending_packets() <= 1, "UDP jitter discards stale packets after interruption");
+        }
+    }
+}
+
+void test_pcm_rate_and_clock()
+{
+    shareaudio::PcmTransition transition;
+    const auto before = constant_stereo_pcm(256, 1000);
+    transition.observe(before);
+    const auto concealed = transition.conceal(256);
+    expect(pcm_sample_at(concealed, 0) > 0 && pcm_sample_at(concealed, 0) < 1000, "PCM loss fades out");
+    expect(pcm_sample_at(concealed, 95 * 4) == 0 && pcm_sample_at(concealed, 255 * 4) == 0,
+        "PCM loss reaches silence");
+    auto after = constant_stereo_pcm(256, 1000);
+    transition.apply(after);
+    expect(pcm_sample_at(after, 0) > 0 && pcm_sample_at(after, 0) < 1000 && pcm_sample_at(after, 95 * 4) == 1000,
+        "PCM resumes with fade in");
+    shareaudio::PcmRateBuffer bounded(4, 2);
+    std::vector<std::uint8_t> input;
+    for (std::int16_t sample = 1; sample <= 6; ++sample) {
+        const auto frame = constant_stereo_pcm(1, sample);
+        input.insert(input.end(), frame.begin(), frame.end());
+    }
+    expect(bounded.push(input) == 2, "PCM ring discards oldest excess frames");
+    expect(bounded.capacity_frames() == 4 && bounded.pending_frames() == 4,
+        "PCM ring occupancy stays within its configured latency bound");
+    std::vector<std::uint8_t> output(16);
+    std::vector<std::uint8_t> newest_frames;
+    for (std::int16_t sample = 3; sample <= 6; ++sample) {
+        const auto frame = constant_stereo_pcm(1, sample);
+        newest_frames.insert(newest_frames.end(), frame.begin(), frame.end());
+    }
+    expect(bounded.read(output, 1.0) == 4 && output == newest_frames,
+        "PCM overrun recovery retains the newest complete frames");
+    shareaudio::PcmRateBuffer fast(1024, 2);
+    fast.push(constant_stereo_pcm(1024, 1000));
+    std::vector<std::uint8_t> clock_output(4000);
+    expect(fast.read(clock_output, 1.005) == 1000, "PCM rate converter produces output");
+    expect(fast.pending_frames() >= 19 && fast.pending_frames() <= 20, "PCM rate converter consumes faster input");
+    shareaudio::PcmRateBuffer slow(1024, 2);
+    slow.push(constant_stereo_pcm(1024, 1000));
+    expect(slow.read(clock_output, 0.995) == 1000, "PCM rate converter produces slower output");
+    expect(slow.pending_frames() >= 29 && slow.pending_frames() <= 30, "PCM rate converter consumes slower input");
+
+    shareaudio::SourceClockEstimator estimator;
+    const auto start = shareaudio::SourceClockEstimator::Clock::time_point {};
+    estimator.observe(0, start);
+    const auto rate = estimator.observe(144072, start + std::chrono::seconds(3));
+    expect(rate > 1.0 && rate < 1.005, "source clock estimator detects faster sender");
+    expect(estimator.observe(150000, start + std::chrono::seconds(20)) == rate, "source clock estimator ignores long gaps");
+    for (const int ppm : {-500, -100, 100, 500}) {
+        shareaudio::SourceClockEstimator simulation;
+        simulation.observe(0, start);
+        const double expected = 1.0 + static_cast<double>(ppm) / 1000000.0;
+        for (int window = 1; window <= 1200; ++window) {
+            const auto seconds = window * 3;
+            const auto frames = static_cast<std::uint64_t>(seconds * 48000.0 * expected);
+            simulation.observe(frames, start + std::chrono::seconds(seconds));
+        }
+        expect(std::abs(simulation.ratio() - expected) < 0.00002, "source clock remains stable for a simulated hour");
+    }
+}
+
 void test_protocol()
 {
+    const std::array<std::uint8_t, shareaudio::ProtocolWriter::stream_header_size> previous_release_header {
+        0x53, 0x41, 0x4C, 0x31, 0x01, 0x02, 0x01, 0x02,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0xBB, 0x80
+    };
+    auto previous_release_stream = shareaudio::ProtocolReader::parse_stream_header(previous_release_header);
+    expect(previous_release_stream.ok(), "current parser accepts captured ShareAudioPC 1.2.0 SAL1 header");
+    if (previous_release_stream.ok()) {
+        expect(previous_release_stream.value().mode == shareaudio::AudioMode::Fast
+                && previous_release_stream.value().packet_size == 1024,
+            "captured previous-release SAL1 header retains Fast PCM semantics");
+    }
+
     std::vector<std::uint8_t> balanced(2048, 1);
     std::vector<std::uint8_t> fast(1024, 2);
     std::vector<std::uint8_t> wrong(7, 3);
@@ -258,6 +701,25 @@ void test_pcm_pipelines()
     std::vector<std::uint8_t> packet;
     expect(transmitter.try_pop_packet(packet), "transmitter pipeline pops first packet");
     expect(packet.size() == 2048, "transmitter packet is balanced size");
+
+    shareaudio::PcmTransmitterPipeline bounded(shareaudio::AudioMode::Fast, 2);
+    bounded.on_captured_pcm(std::vector<std::uint8_t>(1024, 1));
+    bounded.on_captured_pcm(std::vector<std::uint8_t>(1024, 2));
+    bounded.on_captured_pcm(std::vector<std::uint8_t>(1024, 3));
+    expect(bounded.stats().dropped_packets == 1, "full transmitter queue drops one packet");
+    expect(bounded.try_pop_packet(packet) && packet[0] == 2, "full transmitter queue preserves newer audio");
+    expect(bounded.try_pop_packet(packet) && packet[0] == 3, "full transmitter queue retains latest packet");
+    std::atomic_bool running { true };
+    std::thread waiter([&] {
+        std::vector<std::uint8_t> ignored;
+        if (bounded.wait_for_packet(ignored, running)) {
+            ++failures;
+        }
+    });
+    running = false;
+    bounded.wake_waiter();
+    waiter.join();
+    expect(!running, "transmitter wait stops on shutdown");
 
     const auto unchanged_pcm = constant_stereo_pcm(256, -32768);
     shareaudio::PcmTransmitterPipeline full_volume(shareaudio::AudioMode::Fast, 2, shareaudio::VolumeMode::Full);
@@ -497,6 +959,13 @@ void test_session_controller_listen_loopback()
     expect(listening, "session reaches listening state after SAL1 header");
     auto status = session.status_snapshot();
     expect(status.has_detected_mode && status.detected_mode == shareaudio::AudioMode::Balanced, "session autodetects balanced mode");
+    expect(std::find(status.log_events.begin(), status.log_events.end(), "Receiving audio over UDP.") != status.log_events.end(),
+        "session selects UDP when both peers support it");
+    for (int i = 0; i < 30 && session.status_snapshot().bytes_played == 0; ++i) {
+        server.broadcast(std::vector<std::uint8_t>(2048, 42));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    expect(session.status_snapshot().bytes_played > 0, "session plays audio received over UDP");
     expect(session.start_sharing(shareaudio::AudioMode::Balanced).ok(), "session starts sharing while listening");
     auto combined_status = session.status_snapshot();
     expect(combined_status.sharing_active, "combined status reports sharing active");
@@ -509,6 +978,285 @@ void test_session_controller_listen_loopback()
     expect(session.stop_listening().ok(), "session stops loopback listening");
     expect(session.stop_listening().ok(), "session listening stop is idempotent");
     server.stop();
+}
+
+void test_live_audio_mode_changes(std::uint16_t port, bool udp_available)
+{
+    using namespace shareaudio;
+    asio::io_context io;
+    asio::ip::udp::socket occupied(io);
+    if (!udp_available) {
+        occupied.open(asio::ip::udp::v4());
+        occupied.bind({asio::ip::udp::v4(), port});
+    }
+    AppConfig config;
+    config.transmitter.network.port = port;
+    config.receiver.port = port;
+    SessionControllerOptions options;
+    options.backend = SessionAudioBackend::Fake;
+    options.allow_self_connection = true;
+    options.recent_devices_path = std::filesystem::temp_directory_path() / "shareaudio-live-mode-test.json";
+    SessionController sender(config, options);
+    SessionController first(config, options);
+    SessionController second(config, options);
+    if (!sender.start_sharing(AudioMode::Fast).ok()) {
+        expect(false, "live mode transmitter starts");
+        return;
+    }
+    expect(first.start_listening("127.0.0.1").ok(), "first live-mode receiver starts");
+    expect(second.start_listening("127.0.0.1").ok(), "second live-mode receiver starts");
+    auto verify_playback = [&](AudioMode mode) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto a = first.status_snapshot();
+            const auto b = second.status_snapshot();
+            if (a.mode == SessionMode::Idle || b.mode == SessionMode::Idle) break;
+            if (a.receiver_listening && b.receiver_listening && a.detected_mode == mode && b.detected_mode == mode &&
+                a.bytes_played > 0 && b.bytes_played > 0) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    expect(verify_playback(AudioMode::Fast), "both clients receive initial Fast stream");
+    const auto initial = first.status_snapshot();
+    const std::string transport = udp_available ? "Receiving audio over UDP." : "UDP unavailable; using TCP.";
+    expect(std::find(initial.log_events.begin(), initial.log_events.end(), transport) != initial.log_events.end(),
+        "live mode uses the expected transport");
+#if SHAREAUDIO_HAS_LIBOPUS
+    const std::vector<AudioMode> modes { AudioMode::Balanced, AudioMode::Efficient, AudioMode::Fast,
+        AudioMode::Efficient, AudioMode::Balanced, AudioMode::Fast };
+#else
+    expect(!sender.set_audio_mode(AudioMode::Efficient).ok(), "unsupported live mode is rejected");
+    expect(sender.status_snapshot().selected_mode == AudioMode::Fast, "failed mode change preserves previous mode");
+    const std::vector<AudioMode> modes { AudioMode::Balanced, AudioMode::Fast };
+#endif
+    for (const auto mode : modes) {
+        expect(sender.set_audio_mode(mode).ok(), "active audio mode change succeeds");
+        expect(sender.status_snapshot().sharing_active && sender.status_snapshot().selected_mode == mode,
+            "transmitter stays active in the new mode");
+        expect(verify_playback(mode), "both receiver sessions automatically resume in " + to_string(mode));
+    }
+    first.stop_listening();
+    second.stop_listening();
+    sender.stop_sharing();
+}
+
+void test_session_tcp_fallback(shareaudio::AudioMode mode, std::uint16_t port)
+{
+    asio::io_context io;
+    asio::error_code error;
+    asio::ip::udp::socket occupied(io, {asio::ip::udp::v4(), port});
+    shareaudio::PcmBroadcastServer server;
+    auto started = server.start(port, mode);
+    expect(started.ok(), "TCP fallback server starts with UDP port occupied");
+    if (!started.ok()) return;
+    std::vector<std::uint8_t> audio_packet;
+    if (mode == shareaudio::AudioMode::Efficient) {
+#if SHAREAUDIO_HAS_LIBOPUS
+        shareaudio::AudioFormat format;
+        shareaudio::OpusEncoder encoder;
+        const auto initialized = encoder.initialize(format, shareaudio::Defaults::opus_bitrate_bps);
+        expect(initialized.ok(), "Efficient fallback Opus encoder initializes");
+        if (!initialized.ok()) { server.stop(); occupied.close(error); return; }
+        std::vector<std::uint8_t> pcm(shareaudio::Defaults::opus_pcm_frame_bytes, 0);
+        auto encoded = encoder.encode(pcm);
+        expect(encoded.ok(), "Efficient fallback Opus frame encodes");
+        if (!encoded.ok()) { server.stop(); occupied.close(error); return; }
+        auto framed = shareaudio::ProtocolWriter::make_opus_packet(encoded.value());
+        expect(framed.ok(), "Efficient fallback Opus frame uses SAL1 framing");
+        if (!framed.ok()) { server.stop(); occupied.close(error); return; }
+        audio_packet = std::move(framed.value());
+#else
+        server.stop();
+        occupied.close(error);
+        return;
+#endif
+    } else {
+        audio_packet = std::vector<std::uint8_t>(1024, 42);
+    }
+    shareaudio::AppConfig config;
+    config.receiver.port = port;
+    shareaudio::SessionControllerOptions options;
+    options.backend = shareaudio::SessionAudioBackend::Fake;
+    options.allow_self_connection = true;
+    options.recent_devices_path = std::filesystem::temp_directory_path() / "shareaudio-tcp-fallback-recent-test.json";
+    shareaudio::SessionController session(config, options);
+    expect(session.start_listening("127.0.0.1").ok(), "TCP fallback receiver starts");
+    for (int i = 0; i < 150 && !session.status_snapshot().receiver_listening; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto status = session.status_snapshot();
+    expect(status.receiver_listening, "receiver connects via TCP when UDP is unavailable");
+    expect(std::find(status.log_events.begin(), status.log_events.end(), "UDP unavailable; using TCP.") != status.log_events.end(),
+        "receiver reports TCP fallback");
+    for (int i = 0; i < 30 && session.status_snapshot().bytes_played == 0; ++i) {
+        server.broadcast(audio_packet);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    expect(session.status_snapshot().bytes_played > 0,
+        std::string("TCP fallback plays audio in ")
+            + (mode == shareaudio::AudioMode::Fast ? "Fast" : mode == shareaudio::AudioMode::Balanced ? "Balanced" : "Efficient")
+            + " mode");
+    session.stop_listening();
+    server.stop();
+    occupied.close(error);
+}
+
+void test_session_runtime_udp_fallback(shareaudio::AudioMode mode, std::uint16_t port, bool source_active = true)
+{
+    using Tcp = asio::ip::tcp;
+    using Udp = asio::ip::udp;
+    const bool opus_mode = mode == shareaudio::AudioMode::Efficient;
+    std::vector<std::uint8_t> fallback_packet;
+    if (opus_mode) {
+#if SHAREAUDIO_HAS_LIBOPUS
+        shareaudio::AudioFormat format;
+        shareaudio::OpusEncoder encoder;
+        const auto initialized = encoder.initialize(format, shareaudio::Defaults::opus_bitrate_bps);
+        expect(initialized.ok(), "runtime fallback Opus encoder initializes");
+        if (!initialized.ok()) return;
+        std::vector<std::uint8_t> pcm(shareaudio::Defaults::opus_pcm_frame_bytes, 0);
+        auto encoded = encoder.encode(pcm);
+        if (!encoded.ok()) { expect(false, "runtime fallback Opus frame encodes"); return; }
+        auto framed = shareaudio::ProtocolWriter::make_opus_packet(encoded.value());
+        if (!framed.ok()) { expect(false, "runtime fallback Opus frame is SAL1 framed"); return; }
+        fallback_packet = std::move(framed.value());
+#else
+        return;
+#endif
+    } else fallback_packet = std::vector<std::uint8_t>(1024, 42);
+    asio::io_context io;
+    Tcp::acceptor acceptor(io, {Tcp::v4(), port});
+    acceptor.non_blocking(true);
+    Udp::socket udp(io, {Udp::v4(), port});
+    udp.non_blocking(true);
+    std::atomic_bool running { true };
+    std::atomic_bool fallback_connected { false };
+
+    std::thread udp_worker([&] {
+        std::array<std::uint8_t, 64> request {};
+        std::uint32_t sequence = 0;
+        while (running) {
+            Udp::endpoint peer;
+            asio::error_code error;
+            const auto size = udp.receive_from(asio::buffer(request), peer, 0, error);
+            if (!error && size == 32 && request[5] == 2) {
+                auto ack = request;
+                ack[5] = 3;
+                if (source_active) ++sequence;
+                for (std::size_t i = 0; i < 4; ++i) {
+                    ack[16 + i] = static_cast<std::uint8_t>(sequence >> (24U - 8U * i));
+                    ack[20 + i] = static_cast<std::uint8_t>(sequence >> (24U - 8U * i));
+                }
+                udp.send_to(asio::buffer(ack.data(), 24), peer, 0, error);
+            } else if (error == asio::error::would_block || error == asio::error::try_again) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            } else if (error && running) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+    });
+
+    std::thread tcp_worker([&] {
+        const auto accept_next = [&](Tcp::socket& socket) {
+            while (running) {
+                asio::error_code error;
+                acceptor.accept(socket, error);
+                if (!error) return true;
+                if (error != asio::error::would_block && error != asio::error::try_again) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return false;
+        };
+        const auto send_header = [mode](Tcp::socket& socket) {
+            auto header = shareaudio::ProtocolWriter::make_stream_header(mode);
+            if (header.ok()) asio::write(socket, asio::buffer(header.value()));
+        };
+        const auto read_request = [](Tcp::socket& socket) {
+            asio::streambuf request;
+            asio::error_code error;
+            asio::read_until(socket, request, "\r\n\r\n", error);
+            return !error;
+        };
+        try {
+            Tcp::socket initial(io);
+            if (!accept_next(initial)) return;
+            send_header(initial);
+            initial.close();
+
+            Tcp::socket info(io);
+            if (!accept_next(info)) return;
+            if (!read_request(info)) return;
+            const std::string info_body = std::string("{\"codec\":\"") + (opus_mode ? "opus" : "pcm")
+                + "\",\"chunkSize\":1024,\"udp\":{\"version\":1,\"port\":"
+                + std::to_string(port) + "}}";
+            const std::string info_response = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                + std::to_string(info_body.size()) + "\r\n\r\n" + info_body;
+            asio::write(info, asio::buffer(info_response));
+            info.close();
+
+            Tcp::socket control(io);
+            if (!accept_next(control)) return;
+            if (!read_request(control)) return;
+            const std::string credentials = "{\"session\":\"0000000000000001\",\"token\":\"11111111111111111111111111111111\"}";
+            const std::string control_response = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: "
+                + std::to_string(credentials.size()) + "\r\n\r\n" + credentials;
+            asio::write(control, asio::buffer(control_response));
+            control.close();
+
+            Tcp::socket fallback(io);
+            if (!accept_next(fallback)) return;
+            fallback_connected = true;
+            send_header(fallback);
+            const auto packet = fallback_packet;
+            for (int i = 0; i < 100 && running; ++i) {
+                asio::write(fallback, asio::buffer(packet));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        } catch (...) {}
+    });
+
+    shareaudio::AppConfig config;
+    config.receiver.port = port;
+    shareaudio::SessionControllerOptions options;
+    options.backend = shareaudio::SessionAudioBackend::Fake;
+    options.allow_self_connection = true;
+    options.recent_devices_path = std::filesystem::temp_directory_path() / "shareaudio-runtime-udp-fallback-test.json";
+    shareaudio::SessionController session(config, options);
+    expect(session.start_listening("127.0.0.1").ok(), "runtime fallback receiver starts");
+    const auto deadline = std::chrono::steady_clock::now() + (source_active ? std::chrono::seconds(6) : std::chrono::seconds(2));
+    while ((source_active ? session.status_snapshot().bytes_played == 0 : !session.status_snapshot().receiver_listening)
+        && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const auto status = session.status_snapshot();
+    if (!source_active) {
+        expect(status.receiver_listening && !fallback_connected, "UDP silence without source progress does not trigger TCP fallback");
+        expect(std::none_of(status.log_events.begin(), status.log_events.end(), [](const std::string& event) {
+            return event.find("UDP connection lost; switching to TCP") != std::string::npos;
+        }), "UDP silence is not reported as transport loss");
+        session.stop_listening();
+        running = false;
+        asio::error_code ignored;
+        acceptor.close(ignored);
+        udp.close(ignored);
+        if (tcp_worker.joinable()) tcp_worker.join();
+        if (udp_worker.joinable()) udp_worker.join();
+        return;
+    }
+    expect(fallback_connected, "receiver opens a fresh TCP stream after active UDP audio stops");
+    expect(status.detected_mode == mode, "runtime fallback preserves the negotiated audio mode");
+    expect(std::find(status.log_events.begin(), status.log_events.end(), "Receiving audio over UDP.") != status.log_events.end(),
+        "receiver starts UDP in the selected mode before runtime fallback");
+    expect(status.bytes_played > 0, "receiver plays valid audio after runtime TCP fallback");
+    expect(std::any_of(status.log_events.begin(), status.log_events.end(), [](const std::string& event) {
+        return event.find("UDP connection lost; switching to TCP") != std::string::npos;
+    }), "receiver reports runtime UDP-to-TCP fallback");
+    session.stop_listening();
+    running = false;
+    asio::error_code ignored;
+    acceptor.close(ignored);
+    udp.close(ignored);
+    if (tcp_worker.joinable()) tcp_worker.join();
+    if (udp_worker.joinable()) udp_worker.join();
 }
 
 void test_audio_fakes()
@@ -554,6 +1302,9 @@ void test_opus_codec()
             expect(decoded.ok(), "opus decode succeeds");
             if (decoded.ok()) {
                 expect(decoded.value().size() == pcm_in.size(), "decoded pcm size matches input size");
+                auto concealed = decoder.conceal(960);
+                expect(concealed.ok() && concealed.value().size() == pcm_in.size(), "Opus packet loss produces one PCM frame");
+                expect(!decoder.conceal(1).ok(), "Opus packet loss rejects invalid duration");
             }
         }
     }
@@ -567,6 +1318,30 @@ void test_tcp_loopback()
 {
     auto result = shareaudio::run_loopback_tcp_self_test();
     expect(result.ok(), result.ok() ? "loopback TCP self-test passed" : result.error().message);
+    auto cancelled = shareaudio::TcpSocket::connect_to("127.0.0.1", 33777, [] { return true; });
+    expect(!cancelled.ok() && cancelled.error().message == "Connection cancelled.",
+        "TCP connect honors a stopped session before DNS or socket setup");
+}
+
+void test_bounded_tcp_stream_send()
+{
+    constexpr std::uint16_t flowing_port = 39108;
+    std::atomic_size_t received_bytes {};
+    shareaudio::TcpTransmitterServer flowing_server;
+    expect(flowing_server.start(flowing_port, [&received_bytes](std::shared_ptr<shareaudio::TcpSocket> socket) {
+        auto bytes = socket->receive_exact(64 * 1024);
+        if (bytes.ok()) received_bytes = bytes.value().size();
+        socket->close();
+    }).ok(), "flowing TCP test server starts");
+    auto flowing_client = shareaudio::TcpSocket::connect_to("127.0.0.1", flowing_port);
+    if (flowing_client.ok()) {
+        const std::vector<std::uint8_t> payload(64 * 1024, 9);
+        expect(flowing_client.value().send_all_with_timeout(payload, 1000).ok(),
+            "progressing TCP stream write completes within its deadline");
+    } else expect(false, "flowing TCP test client connects");
+    if (flowing_client.ok()) flowing_client.value().close();
+    flowing_server.stop();
+    expect(received_bytes == 64 * 1024, "progressing TCP peer receives the complete payload");
 }
 
 void test_pcm_broadcast_server()
@@ -622,6 +1397,30 @@ void test_hybrid_broadcast_server()
         return;
     }
 
+    const auto read_until_close = [](shareaudio::TcpSocket& socket, std::size_t limit) {
+        std::string result;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (socket.valid() && result.size() < limit && std::chrono::steady_clock::now() < deadline) {
+            auto chunk = socket.receive_with_timeout(1, 100);
+            if (!chunk.ok() || chunk.value().empty()) break;
+            result.push_back(static_cast<char>(chunk.value()[0]));
+        }
+        return result;
+    };
+    const auto read_header = [](shareaudio::TcpSocket& socket) {
+        std::string result;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (socket.valid() && result.size() < 2048 && std::chrono::steady_clock::now() < deadline) {
+            auto chunk = socket.receive_with_timeout(1, 100);
+            if (!chunk.ok() || chunk.value().empty()) break;
+            result.push_back(static_cast<char>(chunk.value()[0]));
+            if (result.size() >= 4 && result.substr(result.size() - 4) == "\r\n\r\n") break;
+        }
+        return result;
+    };
+
+    std::unique_ptr<shareaudio::UdpAudioClient> udp_client;
+
     auto client_info = shareaudio::TcpSocket::connect_to("127.0.0.1", port);
     expect(client_info.ok(), "info client connected");
     if (client_info.ok()) {
@@ -629,14 +1428,7 @@ void test_hybrid_broadcast_server()
         auto sent = client_info.value().send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
         expect(sent.ok(), "info request sent");
 
-        std::string res;
-        while (client_info.value().valid() && res.size() < 2048) {
-            auto chunk = client_info.value().receive_exact(1);
-            if (!chunk.ok() || chunk.value().empty()) {
-                break;
-            }
-            res.push_back(static_cast<char>(chunk.value()[0]));
-        }
+        const auto res = read_until_close(client_info.value(), 2048);
         expect(res.find("HTTP/1.1 200 OK") != std::string::npos, "info response is HTTP 200");
         expect(res.find("\"codec\": \"pcm\"") != std::string::npos, "info JSON contains correct codec");
         expect(res.find("\"chunkSize\": 2048") != std::string::npos, "info JSON contains correct chunkSize");
@@ -649,14 +1441,7 @@ void test_hybrid_broadcast_server()
         auto sent = client_page.value().send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
         expect(sent.ok(), "web receiver page request sent");
 
-        std::string res;
-        while (client_page.value().valid() && res.size() < 20000) {
-            auto chunk = client_page.value().receive_exact(1);
-            if (!chunk.ok() || chunk.value().empty()) {
-                break;
-            }
-            res.push_back(static_cast<char>(chunk.value()[0]));
-        }
+        const auto res = read_until_close(client_page.value(), 20000);
         expect(res.find("ShareAudioPC<br>Web receiver") != std::string::npos, "root page serves the branded web receiver");
         expect(res.find("fetch('/info'") != std::string::npos, "web receiver page queries /info");
         expect(res.find("fetch('/stream'") != std::string::npos, "web receiver page opens /stream");
@@ -678,21 +1463,13 @@ void test_hybrid_broadcast_server()
         auto sent = client_stream.value().send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
         expect(sent.ok(), "stream request sent");
 
-        for (int i = 0; i < 20 && server.stats().connected_clients == 0; ++i) {
+        const auto clients_before_stream = server.stats().connected_clients;
+        for (int i = 0; i < 200 && server.stats().connected_clients < clients_before_stream + 1; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        expect(server.stats().connected_clients >= clients_before_stream + 1, "HTTP stream registers before its first broadcast");
 
-        std::string headers;
-        while (client_stream.value().valid() && headers.size() < 2048) {
-            auto chunk = client_stream.value().receive_exact(1);
-            if (!chunk.ok() || chunk.value().empty()) {
-                break;
-            }
-            headers.push_back(static_cast<char>(chunk.value()[0]));
-            if (headers.size() >= 4 && headers.substr(headers.size() - 4) == "\r\n\r\n") {
-                break;
-            }
-        }
+        const auto headers = read_header(client_stream.value());
         expect(headers.find("HTTP/1.1 200 OK") != std::string::npos, "stream response headers start with 200 OK");
         expect(headers.find("Content-Type: application/octet-stream") != std::string::npos, "stream content type is octet-stream");
         expect(headers.find("Content-Length") == std::string::npos, "stream response has no content length");
@@ -701,18 +1478,20 @@ void test_hybrid_broadcast_server()
         std::vector<std::uint8_t> test_packet(64, 99);
         server.broadcast(test_packet);
 
-        auto received = client_stream.value().receive_exact(64);
+        auto received = client_stream.value().receive_with_timeout(64, 1000);
         expect(received.ok(), "received packet bytes after HTTP headers");
         if (received.ok()) {
             expect(received.value() == test_packet, "received packet content matches sent content exactly");
         }
+        udp_client = shareaudio::UdpAudioClient::connect("127.0.0.1", port, shareaudio::StreamCodec::PcmS16Le);
+        expect(static_cast<bool>(udp_client), "UDP audio client registers after HTTP-only packet test");
     }
 
     const auto clients_before_native = server.stats().connected_clients;
     auto client_native = shareaudio::TcpSocket::connect_to("127.0.0.1", port);
     expect(client_native.ok(), "native client connected");
     if (client_native.ok()) {
-        auto header_bytes = client_native.value().receive_exact(shareaudio::ProtocolWriter::stream_header_size);
+        auto header_bytes = client_native.value().receive_with_timeout(shareaudio::ProtocolWriter::stream_header_size, 3000);
         expect(header_bytes.ok(), "native client received SAL1 header after timeout");
         if (header_bytes.ok()) {
             auto parsed = shareaudio::ProtocolReader::parse_stream_header(header_bytes.value());
@@ -734,29 +1513,60 @@ void test_hybrid_broadcast_server()
             auto sent = slow_stream.value().send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
             expect(sent.ok(), "slow stream request sent");
 
-            std::string headers;
-            while (slow_stream.value().valid() && headers.size() < 2048) {
-                auto chunk = slow_stream.value().receive_exact(1);
-                if (!chunk.ok() || chunk.value().empty()) {
-                    break;
-                }
-                headers.push_back(static_cast<char>(chunk.value()[0]));
-                if (headers.size() >= 4 && headers.substr(headers.size() - 4) == "\r\n\r\n") {
-                    break;
-                }
-            }
+            const auto headers = read_header(slow_stream.value());
             expect(headers.find("HTTP/1.1 200 OK") != std::string::npos, "slow stream response headers start with 200 OK");
         }
 
-        std::vector<std::uint8_t> native_packet(64, 7);
+        std::vector<std::uint8_t> native_packet(2048, 7);
         server.broadcast(native_packet);
         auto received = client_native.value().receive_with_timeout(native_packet.size(), 1000);
         expect(received.ok(), "native client receives packet while HTTP client is slow");
         if (received.ok()) {
             expect(received.value() == native_packet, "native packet content is preserved with slow HTTP client");
         }
+
+        auto browser_audio = client_stream.value().receive_with_timeout(native_packet.size(), 1000);
+        expect(browser_audio.ok() && browser_audio.value() == native_packet,
+            "browser HTTP stream continues while native UDP audio is active");
+
+        if (udp_client) {
+            std::vector<shareaudio::UdpAudioPacket> udp_frames;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (udp_frames.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+                auto frame = udp_client->receive();
+                if (!frame.ok()) break;
+                if (frame.value()) udp_frames.push_back(std::move(*frame.value()));
+                else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            expect(udp_frames.size() == 2, "UDP audio continues alongside native TCP and browser HTTP clients");
+            if (udp_frames.size() == 2) {
+                expect(udp_frames[0].payload.size() == 1024 && udp_frames[1].payload.size() == 1024,
+                    "UDP PCM payloads retain full packet contents");
+                expect(udp_frames[0].sequence + 1 == udp_frames[1].sequence
+                    && udp_frames[0].timestamp + udp_frames[0].frame_count == udp_frames[1].timestamp,
+                    "UDP sequence and sample timestamps advance in order");
+                expect(std::all_of(udp_frames[0].payload.begin(), udp_frames[0].payload.end(), [](auto value) { return value == 7; })
+                    && std::all_of(udp_frames[1].payload.begin(), udp_frames[1].payload.end(), [](auto value) { return value == 7; }),
+                    "UDP payload bytes match the transmitted PCM");
+            }
+        }
+        if (slow_stream.ok()) {
+            const auto drops_before_pressure = server.stats().dropped_packets;
+            const auto timeouts_before_pressure = server.stats().stream_write_timeouts;
+            const std::vector<std::uint8_t> pressure_packet(256 * 1024, 0x5A);
+            for (int i = 0; i < 24; ++i) server.broadcast(pressure_packet);
+            expect(server.stats().dropped_packets > drops_before_pressure,
+                "slow HTTP reader applies bounded queue pressure without blocking broadcast");
+            const auto timeout_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (server.stats().stream_write_timeouts == timeouts_before_pressure
+                && std::chrono::steady_clock::now() < timeout_deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            expect(server.stats().stream_write_timeouts > timeouts_before_pressure,
+                "sustained slow-reader pressure reaches the bounded TCP write deadline");
+        }
     }
 
+    if (udp_client) udp_client->close();
     server.stop();
 }
 
@@ -1147,6 +1957,8 @@ void test_startup_config()
 
 int main()
 {
+    const auto qr = qrcodegen::QrCode::encodeText("http://192.168.1.25:33777/", qrcodegen::QrCode::Ecc::MEDIUM);
+    expect(qr.getSize() >= 21 && qr.getModule(0, 0) && !qr.getModule(1, 1), "QR generator encodes a URL matrix");
     test_config();
     test_protocol();
     test_jitter_buffer();
@@ -1158,9 +1970,25 @@ int main()
     test_app_controller();
     test_session_controller();
     test_session_controller_listen_loopback();
+    test_live_audio_mode_changes(39109, true);
+    test_live_audio_mode_changes(39110, false);
+    test_session_tcp_fallback(shareaudio::AudioMode::Fast, 39097);
+    test_session_tcp_fallback(shareaudio::AudioMode::Balanced, 39100);
+    test_session_tcp_fallback(shareaudio::AudioMode::Efficient, 39101);
+    test_session_runtime_udp_fallback(shareaudio::AudioMode::Fast, 39099);
+    test_session_runtime_udp_fallback(shareaudio::AudioMode::Balanced, 39102);
+    test_session_runtime_udp_fallback(shareaudio::AudioMode::Efficient, 39103);
+    test_session_runtime_udp_fallback(shareaudio::AudioMode::Fast, 39106, false);
     test_audio_fakes();
     test_opus_codec();
     test_tcp_loopback();
+    test_bounded_tcp_stream_send();
+    test_udp_audio_loopback(shareaudio::AudioMode::Fast, 39096);
+    test_udp_audio_loopback(shareaudio::AudioMode::Balanced, 39104);
+    test_udp_audio_loopback(shareaudio::AudioMode::Efficient, 39105);
+    test_udp_registration_security();
+    test_adaptive_udp_jitter();
+    test_pcm_rate_and_clock();
     test_pcm_broadcast_server();
     test_hybrid_broadcast_server();
     test_session_controller_http_opus_fallback();

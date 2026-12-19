@@ -18,12 +18,28 @@ PcmTransmitterPipeline::PcmTransmitterPipeline(AudioMode mode, std::size_t max_q
     , chunker_(mode == AudioMode::Efficient ? Defaults::opus_pcm_frame_bytes : packet_size_for_mode(mode))
     , max_queued_packets_(max_queued_packets)
 {
-    if (mode_ == AudioMode::Efficient) {
-        AudioFormat format;
-        format.sample_rate = Defaults::sample_rate;
-        format.channels = Defaults::channel_count;
-        (void)encoder_.initialize(format, Defaults::opus_bitrate_bps);
+    (void)set_audio_mode(mode, max_queued_packets);
+}
+
+Result<void> PcmTransmitterPipeline::set_audio_mode(AudioMode mode, std::size_t max_queued_packets)
+{
+    std::scoped_lock lock(mutex_);
+    if (mode == mode_ && (mode != AudioMode::Efficient || encoder_)) return Result<void>::success();
+
+    std::unique_ptr<OpusEncoder> encoder;
+    if (mode == AudioMode::Efficient) {
+        encoder = std::make_unique<OpusEncoder>();
+        const auto initialized = encoder->initialize(AudioFormat {}, Defaults::opus_bitrate_bps);
+        if (!initialized.ok()) return initialized;
     }
+    encoder_ = std::move(encoder);
+    mode_ = mode;
+    max_queued_packets_ = max_queued_packets;
+    chunker_ = PcmChunker(mode == AudioMode::Efficient ? Defaults::opus_pcm_frame_bytes : packet_size_for_mode(mode));
+    stats_.dropped_packets += packets_.size();
+    packets_ = {};
+    stats_.queued_packets = 0;
+    return Result<void>::success();
 }
 
 void PcmTransmitterPipeline::on_captured_pcm(std::span<const std::uint8_t> bytes)
@@ -45,7 +61,11 @@ void PcmTransmitterPipeline::on_captured_pcm(std::span<const std::uint8_t> bytes
 
         auto pcm_frame = chunker_.pop_packet();
         if (mode_ == AudioMode::Efficient) {
-            auto encoded = encoder_.encode(pcm_frame);
+            if (!encoder_) {
+                ++stats_.dropped_packets;
+                continue;
+            }
+            auto encoded = encoder_->encode(pcm_frame);
             if (encoded.ok()) {
                 auto wrapped = ProtocolWriter::make_opus_packet(encoded.value());
                 if (wrapped.ok()) {
@@ -63,6 +83,9 @@ void PcmTransmitterPipeline::on_captured_pcm(std::span<const std::uint8_t> bytes
         }
     }
     stats_.queued_packets = packets_.size();
+    if (!packets_.empty()) {
+        packet_ready_.notify_one();
+    }
 }
 
 void PcmTransmitterPipeline::set_volume_mode(VolumeMode volume_mode)
@@ -139,6 +162,25 @@ bool PcmTransmitterPipeline::try_pop_packet(std::vector<std::uint8_t>& packet)
     return true;
 }
 
+bool PcmTransmitterPipeline::wait_for_packet(std::vector<std::uint8_t>& packet, const std::atomic_bool& running)
+{
+    std::unique_lock lock(mutex_);
+    packet_ready_.wait(lock, [&] { return !running.load() || !packets_.empty(); });
+    if (!running.load()) {
+        return false;
+    }
+    packet = std::move(packets_.front());
+    packets_.pop();
+    stats_.queued_packets = packets_.size();
+    return true;
+}
+
+void PcmTransmitterPipeline::wake_waiter()
+{
+    std::scoped_lock lock(mutex_);
+    packet_ready_.notify_all();
+}
+
 TransmitterStats PcmTransmitterPipeline::stats() const
 {
     std::scoped_lock lock(mutex_);
@@ -184,10 +226,22 @@ Result<void> PcmReceiverPipeline::receive_pcm(std::span<const std::uint8_t> byte
         if (!decoded.ok()) {
             return Result<void>::failure(decoded.error());
         }
+        if (decoded.value().size() % stereo_frame_bytes != 0)
+            return Result<void>::failure(make_error(ErrorCode::CodecError, "Decoded PCM is not frame-aligned."));
+        transition_.apply(decoded.value());
         jitter_.push(decoded.value());
         bytes_received_ += bytes.size();
     } else {
-        jitter_.push(bytes);
+        if (bytes.size() % stereo_frame_bytes != 0)
+            return Result<void>::failure(make_error(ErrorCode::InvalidArgument, "PCM data is not frame-aligned."));
+        if (transition_.fading_in()) {
+            std::vector<std::uint8_t> adjusted(bytes.begin(), bytes.end());
+            transition_.apply(adjusted);
+            jitter_.push(adjusted);
+        } else {
+            transition_.observe(bytes);
+            jitter_.push(bytes);
+        }
         bytes_received_ += bytes.size();
     }
     return Result<void>::success();
@@ -207,10 +261,30 @@ Result<void> PcmReceiverPipeline::pump_playback(std::size_t byte_count)
     return Result<void>::success();
 }
 
+Result<void> PcmReceiverPipeline::receive_silence(std::size_t frame_count)
+{
+    if (frame_count == 0 || frame_count > Defaults::opus_frame_size_samples) {
+        return Result<void>::failure(make_error(ErrorCode::InvalidArgument, "Invalid silence duration."));
+    }
+    std::scoped_lock lock(mutex_);
+    if (mode_ == AudioMode::Efficient) {
+        auto concealed = decoder_.conceal(frame_count);
+        if (concealed.ok()) {
+            transition_.apply(concealed.value());
+            jitter_.push(concealed.value());
+            return Result<void>::success();
+        }
+    }
+    const auto silence = transition_.conceal(frame_count);
+    jitter_.push(silence);
+    return Result<void>::success();
+}
+
 void PcmReceiverPipeline::reset()
 {
     std::scoped_lock lock(mutex_);
     jitter_.reset();
+    transition_.reset();
     bytes_received_ = 0;
     bytes_played_ = 0;
     playback_errors_ = 0;

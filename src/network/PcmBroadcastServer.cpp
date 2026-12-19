@@ -11,20 +11,27 @@
 namespace shareaudio {
 namespace {
 
-// Per-client backlog cap. Keeps a slow/stalled client from building latency:
-// a client that cannot drain its queue is dropped instead of delaying the stream.
-constexpr std::size_t max_stream_client_queue = 8;
-
 std::span<const std::uint8_t> bytes_view(const std::string& value)
 {
     return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(value.data()), value.size());
 }
 
+StreamHeader header_for_mode(AudioMode mode)
+{
+    StreamHeader stream;
+    stream.mode = mode;
+    stream.codec = mode == AudioMode::Efficient ? StreamCodec::Opus : StreamCodec::PcmS16Le;
+    stream.packet_size = mode == AudioMode::Efficient ? Defaults::max_opus_frame_bytes : static_cast<std::uint32_t>(packet_size_for_mode(mode));
+    return stream;
+}
+
 } // namespace
 
 struct PcmBroadcastServer::StreamClient {
-    explicit StreamClient(std::shared_ptr<TcpSocket> stream_socket)
+    StreamClient(std::shared_ptr<TcpSocket> stream_socket, std::size_t queue_limit, std::uint32_t send_timeout_ms)
         : socket(std::move(stream_socket))
+        , max_queue_size(queue_limit)
+        , send_timeout_ms(send_timeout_ms)
     {
     }
 
@@ -65,7 +72,9 @@ struct PcmBroadcastServer::StreamClient {
         return running.load(std::memory_order_acquire);
     }
 
-    bool enqueue(std::span<const std::uint8_t> packet)
+    [[nodiscard]] bool timed_out() const { return write_timed_out.load(std::memory_order_acquire); }
+
+    bool enqueue(std::span<const std::uint8_t> packet, bool& dropped)
     {
         if (!active()) {
             return false;
@@ -73,8 +82,12 @@ struct PcmBroadcastServer::StreamClient {
 
         {
             std::scoped_lock lock(mutex);
-            if (stopping || queue.size() >= max_stream_client_queue) {
+            if (stopping) {
                 return false;
+            }
+            if (queue.size() >= max_queue_size) {
+                queue.pop_front();
+                dropped = true;
             }
             queue.emplace_back(packet.begin(), packet.end());
         }
@@ -98,8 +111,9 @@ struct PcmBroadcastServer::StreamClient {
                 queue.pop_front();
             }
 
-            auto result = socket->send_all(packet);
+            auto result = socket->send_all_with_timeout(packet, send_timeout_ms);
             if (!result.ok()) {
+                if (result.error().code == ErrorCode::Timeout) write_timed_out = true;
                 Logger::warning("Dropping PCM broadcast client: " + result.error().message);
                 break;
             }
@@ -112,12 +126,15 @@ struct PcmBroadcastServer::StreamClient {
     }
 
     std::shared_ptr<TcpSocket> socket;
+    const std::size_t max_queue_size;
+    const std::uint32_t send_timeout_ms;
     mutable std::mutex mutex;
     std::condition_variable cv;
     std::deque<std::vector<std::uint8_t>> queue;
     std::thread worker;
     bool stopping {};
     std::atomic_bool running { true };
+    std::atomic_bool write_timed_out {};
 };
 
 std::string web_receiver_html()
@@ -277,8 +294,8 @@ std::string web_receiver_html()
     let droppedPackets = 0;
     let abortController = null;
     let isConnected = false;
-    let isConnecting = false;
     let disconnectRequested = false;
+    const scheduledSources = new Set();
     let playbackPrimed = false;
     let lastInstabilityTime = 0;
     let lastTargetTrimTime = 0;
@@ -318,17 +335,17 @@ std::string web_receiver_html()
       disconnectRequested = true;
       if (abortController) {
         abortController.abort();
-        abortController = null;
       }
-      if (audioContext) {
-        audioContext.close().catch(() => {});
-        audioContext = null;
+      setStatus('Disconnecting...');
+    }
+
+    function clearPlayback() {
+      for (const source of scheduledSources) {
+        try { source.stop(); } catch (_) {}
       }
-      nextPlayTime = 0;
+      scheduledSources.clear();
       playbackPrimed = false;
-      bufferText.textContent = '-';
-      setStatus('Disconnected.');
-      setConnected(false);
+      nextPlayTime = 0;
     }
 
     function appendBytes(left, right) {
@@ -413,30 +430,19 @@ std::string web_receiver_html()
       const source = audioContext.createBufferSource();
       source.buffer = audioBuffer;
       source.connect(audioContext.destination);
+      scheduledSources.add(source);
+      source.onended = () => scheduledSources.delete(source);
       source.start(nextPlayTime);
       nextPlayTime += audioBuffer.duration;
       updateBufferMetric();
     }
 
     async function connectAudio() {
-      if (isConnected || isConnecting) {
-        return;
-      }
-
-      isConnecting = true;
-      disconnectRequested = false;
-      abortController = new AbortController();
-      connectButton.disabled = true;
-      connectButton.textContent = 'Connecting...';
-      connectButton.classList.remove('disconnect');
       droppedPackets = 0;
       droppedText.textContent = '0';
       bufferText.textContent = '-';
       playbackPrimed = false;
       setStatus('Loading stream metadata...');
-
-      audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-      await audioContext.resume();
 
       const infoResponse = await fetch('/info', { cache: 'no-store', signal: abortController.signal });
       if (!infoResponse.ok) {
@@ -450,6 +456,11 @@ std::string web_receiver_html()
       if (!streamResponse.ok || !streamResponse.body) {
         throw new Error('Unable to open /stream: HTTP ' + streamResponse.status);
       }
+      const streamMode = streamResponse.headers.get('X-Audio-Mode');
+      if (streamMode && streamMode !== modeText.textContent) {
+        await streamResponse.body.cancel();
+        throw new Error('Audio mode changed.');
+      }
 
       const reader = streamResponse.body.getReader();
       let buffer = new Uint8Array(0);
@@ -457,9 +468,6 @@ std::string web_receiver_html()
       lastInstabilityTime = audioContext.currentTime;
       lastTargetTrimTime = audioContext.currentTime;
       setStatus('Buffering PCM audio...');
-      isConnecting = false;
-      setConnected(true);
-
       while (true) {
         const result = await reader.read();
         if (result.done) {
@@ -490,22 +498,32 @@ std::string web_receiver_html()
         disconnectAudio();
         return;
       }
-
+      disconnectRequested = false;
+      abortController = new AbortController();
+      setConnected(true);
       try {
-        await connectAudio();
-      } catch (error) {
-        if (disconnectRequested || error.name === 'AbortError') {
-          setStatus('Disconnected.');
-        } else {
-          setStatus(error.message, true);
+        audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+        await audioContext.resume();
+        while (!disconnectRequested) {
+          try {
+            await connectAudio();
+          } catch (error) {
+            clearPlayback();
+            if (disconnectRequested) break;
+            setStatus('Reconnecting: ' + error.message);
+            await new Promise(resolve => setTimeout(resolve, 250));
+          }
         }
+      } catch (error) {
+        setStatus(error.message, true);
       } finally {
-        isConnecting = false;
+        clearPlayback();
         abortController = null;
         if (audioContext) {
           audioContext.close().catch(() => {});
           audioContext = null;
         }
+        if (disconnectRequested) setStatus('Disconnected.');
         setConnected(false);
       }
     });
@@ -516,11 +534,7 @@ std::string web_receiver_html()
 
 Result<void> PcmBroadcastServer::start(std::uint16_t port, AudioMode mode)
 {
-    StreamHeader stream;
-    stream.mode = mode;
-    stream.codec = mode == AudioMode::Efficient ? StreamCodec::Opus : StreamCodec::PcmS16Le;
-    stream.packet_size = mode == AudioMode::Efficient ? Defaults::max_opus_frame_bytes : static_cast<std::uint32_t>(packet_size_for_mode(mode));
-    return start(port, stream);
+    return start(port, header_for_mode(mode));
 }
 
 Result<void> PcmBroadcastServer::start(std::uint16_t port, const StreamHeader& header)
@@ -531,10 +545,22 @@ Result<void> PcmBroadcastServer::start(std::uint16_t port, const StreamHeader& h
         return Result<void>::failure(encoded_header.error());
     }
     stream_header_ = encoded_header.value();
+    stopping_ = false;
+    port_ = port;
+    (void)udp_.start(port);
 
-    return server_.start(port, [this](std::shared_ptr<TcpSocket> client) {
+    auto started = server_.start(port, [this](std::shared_ptr<TcpSocket> client) {
         auto preview = client->receive_with_timeout(4, 150);
         bool is_http = false;
+        StreamHeader header;
+        std::array<std::uint8_t, ProtocolWriter::stream_header_size> encoded;
+        std::uint64_t generation;
+        {
+            std::scoped_lock lock(mutex_);
+            header = active_header_;
+            encoded = stream_header_;
+            generation = generation_;
+        }
 
         if (preview.ok()) {
             const auto& bytes = preview.value();
@@ -573,21 +599,23 @@ Result<void> PcmBroadcastServer::start(std::uint16_t port, const StreamHeader& h
             }
 
             if (path == "/info") {
-                std::string codec_str = (active_header_.codec == StreamCodec::Opus) ? "opus" : "pcm";
+                std::string codec_str = (header.codec == StreamCodec::Opus) ? "opus" : "pcm";
                 std::size_t clients_count = 0;
                 {
                     std::scoped_lock lock(mutex_);
-                    clients_count = active_client_count_locked();
+                    clients_count = active_client_count_locked() + udp_controls_.size();
                 }
 
                 std::string json = "{\n"
                     "  \"status\": \"streaming\",\n"
                     "  \"connectedClients\": " + std::to_string(clients_count) + ",\n"
-                    "  \"sampleRate\": " + std::to_string(active_header_.sample_rate) + ",\n"
-                    "  \"channels\": " + std::to_string(active_header_.channels) + ",\n"
+                    "  \"sampleRate\": " + std::to_string(header.sample_rate) + ",\n"
+                    "  \"channels\": " + std::to_string(header.channels) + ",\n"
                     "  \"codec\": \"" + codec_str + "\",\n"
+                    "  \"audioMode\": \"" + to_string(header.mode) + "\",\n"
                     "  \"bitrate\": 128000,\n"
-                    "  \"chunkSize\": " + std::to_string(active_header_.packet_size) + "\n"
+                    "  \"chunkSize\": " + std::to_string(header.packet_size) +
+                    (udp_.running() ? ",\n  \"udp\": {\"version\": 1, \"port\": " + std::to_string(port_) + "}\n" : "\n") +
                     "}\n";
 
                 std::string response = "HTTP/1.1 200 OK\r\n"
@@ -600,13 +628,45 @@ Result<void> PcmBroadcastServer::start(std::uint16_t port, const StreamHeader& h
                 client->close();
                 return;
             }
+            else if (path == "/udp") {
+                std::optional<UdpSessionCredentials> credentials;
+                {
+                    std::scoped_lock lock(mutex_);
+                    if (!stopping_ && generation == generation_) {
+                        credentials = udp_.add_session(client->peer_address());
+                        if (credentials) udp_controls_.push_back(client);
+                    }
+                }
+                if (!credentials) {
+                    (void)client->send_all(bytes_view("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                    client->close();
+                    return;
+                }
+                const std::string body = "{\"session\":\"" + credentials->id_hex() +
+                    "\",\"token\":\"" + credentials->token_hex() + "\",\"audioMode\":\"" + to_string(header.mode) + "\"}";
+                const std::string response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    "Connection: keep-alive\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+                if (client->send_all(bytes_view(response)).ok()) {
+                    while (!stopping_ && udp_.session_alive(credentials->id)) {
+                        auto byte = client->receive_with_timeout(1, 500);
+                        if (byte.ok() || byte.error().code != ErrorCode::Timeout) break;
+                    }
+                }
+                client->close();
+                udp_.remove_session(credentials->id);
+                {
+                    std::scoped_lock lock(mutex_);
+                    std::erase(udp_controls_, client);
+                }
+                return;
+            }
             else if (path == "/stream") {
                 std::string response = "HTTP/1.1 200 OK\r\n"
                     "Content-Type: application/octet-stream\r\n"
                     "Connection: keep-alive\r\n"
                     "Cache-Control: no-cache, no-store, must-revalidate\r\n"
                     "Pragma: no-cache\r\n"
-                    "\r\n";
+                    "X-Audio-Mode: " + to_string(header.mode) + "\r\n\r\n";
 
                 auto sent_headers = client->send_all(bytes_view(response));
                 if (!sent_headers.ok()) {
@@ -629,7 +689,7 @@ Result<void> PcmBroadcastServer::start(std::uint16_t port, const StreamHeader& h
             }
         }
         else {
-            auto sent_header = client->send_all(stream_header_);
+            auto sent_header = client->send_all(encoded);
             if (!sent_header.ok()) {
                 Logger::warning("Dropping PCM broadcast client before registration: " + sent_header.error().message);
                 client->close();
@@ -639,14 +699,45 @@ Result<void> PcmBroadcastServer::start(std::uint16_t port, const StreamHeader& h
             }
         }
 
-        register_stream_client(std::move(client));
+        register_stream_client(std::move(client), generation);
         Logger::info("PCM broadcast client connected.");
     });
+    if (!started.ok()) udp_.stop();
+    return started;
+}
+
+Result<void> PcmBroadcastServer::set_audio_mode(AudioMode mode)
+{
+    const auto header = header_for_mode(mode);
+    auto encoded = ProtocolWriter::make_stream_header(header);
+    if (!encoded.ok()) return Result<void>::failure(encoded.error());
+    std::vector<std::shared_ptr<StreamClient>> clients;
+    {
+        std::scoped_lock lock(mutex_);
+        if (active_header_.mode == mode) return Result<void>::success();
+        ++generation_;
+        active_header_ = header;
+        stream_header_ = encoded.value();
+        udp_.clear_sessions();
+        for (auto& control : udp_controls_) control->close();
+        udp_controls_.clear();
+        clients = std::move(clients_);
+        clients_.clear();
+        stats_.connected_clients = 0;
+    }
+    for (auto& client : clients) client->stop();
+    return Result<void>::success();
 }
 
 void PcmBroadcastServer::stop()
 {
+    stopping_ = true;
+    {
+        std::scoped_lock lock(mutex_);
+        for (auto& control : udp_controls_) control->close();
+    }
     server_.stop();
+    udp_.stop();
 
     std::vector<std::shared_ptr<StreamClient>> clients;
     {
@@ -666,27 +757,40 @@ void PcmBroadcastServer::stop()
 void PcmBroadcastServer::broadcast(std::span<const std::uint8_t> packet)
 {
     std::scoped_lock lock(mutex_);
+    if (active_header_.codec == StreamCodec::Opus &&
+        packet.size() > UdpAudioProtocol::max_datagram_size - UdpAudioProtocol::header_size + 2) {
+        for (auto& control : udp_controls_) control->close();
+    }
+    const auto udp_stats = udp_.broadcast(active_header_.codec, packet);
+    stats_.bytes_sent += udp_stats.bytes_sent;
+    stats_.dropped_packets += udp_stats.dropped_packets;
     auto remove_from = std::remove_if(clients_.begin(), clients_.end(), [&](const std::shared_ptr<StreamClient>& client) {
         if (!client || !client->active()) {
+            if (client && client->timed_out()) ++stats_.stream_write_timeouts;
             ++stats_.dropped_clients;
             return true;
         }
 
-        if (client->enqueue(packet)) {
+        bool dropped = false;
+        if (client->enqueue(packet, dropped)) {
             stats_.bytes_sent += packet.size();
+            if (dropped) ++stats_.dropped_packets;
         }
         return false;
     });
 
     clients_.erase(remove_from, clients_.end());
-    stats_.connected_clients = active_client_count_locked();
+    stats_.connected_clients = active_client_count_locked() + udp_controls_.size();
 }
 
 BroadcastStats PcmBroadcastServer::stats() const
 {
     std::scoped_lock lock(mutex_);
     BroadcastStats result = stats_;
-    result.connected_clients = active_client_count_locked();
+    result.connected_clients = active_client_count_locked() + udp_controls_.size();
+    for (const auto& client : clients_) {
+        if (client && client->timed_out()) ++result.stream_write_timeouts;
+    }
     return result;
 }
 
@@ -695,12 +799,22 @@ bool PcmBroadcastServer::running() const
     return server_.running();
 }
 
-void PcmBroadcastServer::register_stream_client(std::shared_ptr<TcpSocket> client)
+void PcmBroadcastServer::register_stream_client(std::shared_ptr<TcpSocket> client, std::uint64_t generation)
 {
-    auto stream_client = std::make_shared<StreamClient>(std::move(client));
+    std::scoped_lock lock(mutex_);
+    if (stopping_ || generation != generation_) {
+        client->close();
+        return;
+    }
+    const auto mode = active_header_.mode;
+    const std::size_t queue_limit = mode == AudioMode::Fast ? 4 : (mode == AudioMode::Balanced ? 2 : 1);
+    const std::uint32_t send_timeout_ms = mode == AudioMode::Fast ? 100 : mode == AudioMode::Balanced ? 150 : 200;
+    const std::size_t send_buffer_bytes = mode == AudioMode::Efficient ? 1024 : 4096;
+    auto send_buffer = client->set_send_buffer_size(send_buffer_bytes);
+    if (!send_buffer.ok()) Logger::warning("Unable to limit TCP stream send buffer: " + send_buffer.error().message);
+    auto stream_client = std::make_shared<StreamClient>(std::move(client), queue_limit, send_timeout_ms);
     stream_client->start();
 
-    std::scoped_lock lock(mutex_);
     clients_.push_back(std::move(stream_client));
     stats_.connected_clients = active_client_count_locked();
 }

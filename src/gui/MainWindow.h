@@ -61,6 +61,7 @@ private:
     void stop_listening();
     void stop_session();
     void copy_selected_ip();
+    void share_server();
     void copy_diagnostics();
     void show_help();
     void show_error(const QString& message);
@@ -85,16 +86,19 @@ private:
     QLabel* buffer_label_ {};
     QLabel* underruns_label_ {};
     QLabel* volume_gain_label_ {};
+    QLabel* home_server_state_ {};
+    QLabel* home_client_state_ {};
 
     QComboBox* mode_combo_ {};
     QComboBox* capture_combo_ {};
     QComboBox* playback_combo_ {};
     QPushButton* theme_button_ {};
     QLineEdit* host_input_ {};
-    QListWidget* local_ips_list_ {};
-    QListWidget* capture_devices_list_ {};
-    QListWidget* playback_devices_list_ {};
-    QListWidget* recent_devices_list_ {};
+    QLineEdit* home_host_input_ {};
+    QComboBox* local_ips_combo_ {};
+    QComboBox* capture_devices_combo_ {};
+    QComboBox* playback_devices_combo_ {};
+    QComboBox* recent_hosts_combo_ {};
     QPlainTextEdit* log_view_ {};
     QGroupBox* status_panel_ {};
     QCheckBox* tray_mode_checkbox_ {};
@@ -103,6 +107,9 @@ private:
 
     QPushButton* start_share_button_ {};
     QPushButton* connect_button_ {};
+    QPushButton* server_action_button_ {};
+    QPushButton* share_server_button_ {};
+    QPushButton* client_action_button_ {};
     QPushButton* help_footer_button_ {};
     QSlider* volume_slider_ {};
     QTabWidget* tabs_ {};

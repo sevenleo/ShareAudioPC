@@ -15,7 +15,7 @@ enum class AppMode {
 
 struct AppStatus {
     AppMode mode { AppMode::Idle };
-    AudioMode audio_mode { AudioMode::Balanced };
+    AudioMode audio_mode { AudioMode::Fast };
     std::size_t connected_clients {};
     std::size_t jitter_buffer_depth {};
 };

@@ -182,4 +182,24 @@ Result<std::vector<std::uint8_t>> OpusDecoder::decode(std::span<const std::uint8
 #endif
 }
 
+Result<std::vector<std::uint8_t>> OpusDecoder::conceal(std::size_t frame_count)
+{
+    if (!initialized_)
+        return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::InvalidState, "Opus decoder is not initialized."));
+    if (frame_count != Defaults::opus_frame_size_samples)
+        return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::InvalidArgument, "Unsupported Opus loss duration."));
+#if SHAREAUDIO_HAS_LIBOPUS
+    std::vector<opus_int16> pcm(frame_count * static_cast<std::size_t>(format_.channels));
+    const int decoded = opus_decode(static_cast<::OpusDecoder*>(state_), nullptr, 0, pcm.data(),
+                                    static_cast<int>(frame_count), 0);
+    if (decoded < 0)
+        return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::CodecError, "Opus loss concealment failed."));
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(decoded) * format_.channels * sizeof(opus_int16));
+    std::memcpy(bytes.data(), pcm.data(), bytes.size());
+    return Result<std::vector<std::uint8_t>>::success(std::move(bytes));
+#else
+    return Result<std::vector<std::uint8_t>>::failure(make_error(ErrorCode::NotSupported, "libopus is not linked in this build."));
+#endif
+}
+
 } // namespace shareaudio

@@ -2,14 +2,17 @@
 
 #include "audio/IAudioCapture.h"
 #include "audio/IAudioPlayback.h"
+#include "audio/PcmTransition.h"
 #include "codec/OpusCodec.h"
 #include "protocol/JitterBuffer.h"
 #include "protocol/PcmChunker.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <memory>
 #include <queue>
 #include <span>
 #include <vector>
@@ -31,10 +34,13 @@ public:
         VolumeMode volume_mode = VolumeMode::Full);
 
     void on_captured_pcm(std::span<const std::uint8_t> bytes);
+    Result<void> set_audio_mode(AudioMode mode, std::size_t max_queued_packets);
     void set_volume_gain(float gain);
     void set_volume_mode(VolumeMode volume_mode);
     [[nodiscard]] float volume_gain() const;
     bool try_pop_packet(std::vector<std::uint8_t>& packet);
+    bool wait_for_packet(std::vector<std::uint8_t>& packet, const std::atomic_bool& running);
+    void wake_waiter();
     [[nodiscard]] TransmitterStats stats() const;
     void reset();
 
@@ -42,10 +48,11 @@ private:
     std::vector<std::uint8_t> apply_volume_gain(std::span<const std::uint8_t> bytes);
 
     mutable std::mutex mutex_;
+    std::condition_variable packet_ready_;
     AudioMode mode_;
     VolumeMode volume_mode_;
     PcmChunker chunker_;
-    OpusEncoder encoder_;
+    std::unique_ptr<OpusEncoder> encoder_;
     std::queue<std::vector<std::uint8_t>> packets_;
     std::size_t max_queued_packets_ {};
     TransmitterStats stats_;
@@ -70,6 +77,7 @@ public:
 
     Result<void> start();
     Result<void> receive_pcm(std::span<const std::uint8_t> bytes);
+    Result<void> receive_silence(std::size_t frame_count);
     Result<void> pump_playback(std::size_t byte_count);
     void reset();
     [[nodiscard]] ReceiverStats stats() const;
@@ -83,6 +91,7 @@ private:
     std::size_t playback_errors_ {};
     AudioMode mode_;
     OpusDecoder decoder_;
+    PcmTransition transition_;
 };
 
 } // namespace shareaudio

@@ -9,7 +9,7 @@
 
 # ShareAudioPC
 
-ShareAudioPC is the user-facing name of the native Windows/Linux LAN audio transmitter and receiver for low-latency local-network audio sharing. A machine can run as a transmitter, capturing local system audio and broadcasting it over TCP, as a receiver, connecting to another transmitter and playing the stream locally, or through the GUI as both at the same time.
+ShareAudioPC is the user-facing name of the native Windows/Linux LAN audio transmitter and receiver for low-latency local-network audio sharing. Native desktop and Android peers use UDP for live audio with automatic TCP fallback; browser streaming continues over HTTP/TCP.
 
 The CMake project identifier and CLI help text still use the historical name `ShareAudioLite`; the GUI title, tray, dialogs, diagnostics, and browser page use `ShareAudioPC`.
 
@@ -19,7 +19,10 @@ The original idea was a Windows-native C#/WinUI application. The current impleme
 - `shareaudio_gui`: optional Qt Widgets desktop application, built when `SHAREAUDIO_ENABLE_DESKTOP_UI=ON` and Qt6 Widgets is available.
 - `shareaudio_tests`: automated test binary, built when `SHAREAUDIO_ENABLE_TESTS=ON`.
 
-This file is the consolidated technical reference for the project. Recent change history is in `docs/CHANGELOG.md`; planned work is in `docs/PLAN.md`.
+This file is the consolidated technical reference for the project. Recent change history is in [CHANGELOG.md](CHANGELOG.md); planned work is in [PLAN.md](PLAN.md).
+
+The Windows build guide covers how to handle an already-running desktop instance during packaging and where to find the resulting package.
+For every significant application change, especially bug fixes and new features, use `build.bat` to compile, test, and package into `CUSTOM_RELEASE_FOLDER` from `.env`, or the documented default when unset. The script supports release and debug, reports the absolute package directory and exit status, and manages the running GUI lifecycle.
 
 ## Local Workspace
 
@@ -29,15 +32,16 @@ The desktop repository can be checked out into `ShareAudio/ShareAudioPC/` alongs
 
 Current implementation:
 
+- Native PC and Android peers negotiate UDP audio through a TCP control endpoint and exchange bounded `SAU1` datagrams; receivers reconnect over TCP if UDP cannot start or stops delivering audio while the source is active.
 - Language: C++20.
 - Version source: `CMakeLists.txt` defines `PROJECT_VERSION`, which is exported as `SHAREAUDIO_VERSION` and displayed by the CLI, GUI footer, General tab, and copied diagnostics. This application version is independent from the native `SAL1` wire-protocol version, which remains `1` for compatibility.
 - Build system: CMake with Windows presets currently present.
 - Audio backend: miniaudio.
 - Networking: standalone Asio.
 - Codec: libopus through CMake integration when `SHAREAUDIO_ENABLE_OPUS=ON`.
-- Default TCP port: `33777`.
-- Native stream protocol: raw TCP with a 16-byte `SAL1` header.
-- Browser/mobile compatibility: hybrid TCP/HTTP auto-detect with `/info`, `/stream`, and `/`.
+- Default TCP and UDP port: `33777` (both transports must be allowed through the sender firewall).
+- Native stream protocols: UDP `SAU1` datagrams for negotiated live audio; TCP streams use the 16-byte `SAL1` header and remain the compatibility/fallback path.
+- Browser compatibility: hybrid TCP/HTTP auto-detect with `/info`, `/stream`, and `/`; browser playback remains TCP/HTTP.
 - Audio format: 48 kHz, stereo, signed 16-bit PCM, little-endian.
 - Supported `AudioMode` selection: Balanced, Fast, and Efficient. Balanced/Fast are PCM streaming modes. Efficient uses the Opus codec components described in the AudioMode section.
 - Supported transmitter `VolumeMode`: Full preserves captured samples; Windows-only System follows the selected output endpoint master volume.
@@ -47,8 +51,10 @@ Current implementation:
 - Persistence: recent devices and config JSON helpers.
 - Portable startup config: `shareaudio.cfg` next to executable.
 - Single-instance behavior: PID lock file handling.
-- GUI: Qt Widgets, four-tab layout, system tray support, embedded icon/resources, default device pre-selection.
-- GUI visual system: Qt dashboard with Home, Server, Client, and Extra tabs, persistent footer, and matching light/dark palettes.
+- GUI: Qt Widgets, five-tab layout, system tray support, embedded icon/resources, default device pre-selection.
+- GUI visual system: Qt dashboard with Home, Server, Client, Settings, and Logs tabs, persistent footer, and matching light/dark palettes.
+- Server sharing: choose a local IP and copy its HTTP address or show a locally generated QR Code while sharing is active.
+- QR generation: vendored Project Nayuki QR-Code-generator v1.8.0 (MIT), rendered by Qt without runtime internet access or an additional DLL.
 
 Implemented components include:
 
@@ -60,8 +66,8 @@ Implemented components include:
 - miniaudio capture/playback backend with device notification/disconnect callbacks.
 - Generated tone and null audio test backends.
 - PCM packet chunker.
-- Fixed-size jitter buffer.
-- TCP server/client primitives.
+- Bounded TCP buffering, adaptive UDP jitter buffering, packet loss concealment, and source-clock/PCM rate correction.
+- TCP server/client primitives and authenticated UDP session transport.
 - PCM broadcast server.
 - Local IPv4/IPv6 enumeration and self-connection blocking.
 - Recent devices storage.
@@ -85,9 +91,9 @@ The project is organized around a reusable `shareaudio_core` library plus thin C
 | `src/app/` | Application orchestration, config, logging, result/error types, startup config, single-instance handling, and session controller. |
 | `src/audio/` | Audio interfaces, audio data types, capture/playback abstractions, miniaudio backend, and audio pipeline helpers. |
 | `src/codec/` | Opus encoder/decoder wrappers and codec integration. |
-| `src/network/` | TCP socket wrapper, loopback network test helper, and PCM broadcast server. |
+| `src/network/` | TCP socket wrapper, UDP audio client/server, loopback network test helper, and hybrid PCM broadcast server. |
 | `src/platform/` | Platform-specific local IP enumeration. |
-| `src/protocol/` | `SAL1` protocol encoding/decoding, PCM chunking, and jitter buffer. |
+| `src/protocol/` | `SAL1` and `SAU1` encoding/decoding, PCM chunking, and fixed/adaptive jitter buffers. |
 | `src/storage/` | Recent transmitter/device persistence. |
 | `src/ui/` | Console UI command parser and CLI user interaction. |
 | `src/gui/` | Qt Widgets main window and GUI behavior. |
@@ -103,6 +109,8 @@ Important source files:
 - `src/audio/AudioPipeline.cpp`: transmitter/receiver audio pipeline helpers.
 - `src/codec/OpusCodec.cpp`: libopus-backed encoder/decoder wrapper.
 - `src/network/PcmBroadcastServer.cpp`: TCP server, client classification, HTTP routes, and audio broadcasting.
+- `src/network/UdpAudioServer.cpp` and `UdpAudioClient.cpp`: authenticated UDP session registration, datagram delivery, and liveness tracking.
+- `src/protocol/AdaptiveUdpJitter.cpp`: bounded jitter adaptation, packet ordering, loss accounting, and stale-audio discard.
 - `src/network/TcpSocket.cpp`: client socket operations and exact read/write helpers.
 - `src/protocol/Protocol.cpp`: `SAL1` header and packet framing helpers.
 - `src/protocol/PcmChunker.cpp`: fixed-size PCM packetization.
@@ -110,8 +118,16 @@ Important source files:
 - `src/platform/LocalIp.cpp`: local IP enumeration and self-connection support.
 - `src/storage/RecentDevices.cpp`: recent device/IP persistence.
 - `src/ui/ConsoleUi.cpp`: CLI commands and help text.
-- `src/gui/MainWindow.cpp`: Qt dashboard, four-tab workspace, config prefill, and UI actions.
+- `src/gui/MainWindow.cpp`: Qt dashboard, five-tab workspace, config prefill, and UI actions.
 - `src/gui/Theme.cpp`: static Qt stylesheets for the light and dark palettes, including object-name-based primary Start/Stop button styling.
+
+## Native UDP Transport
+
+Native desktop clients first try a silent TCP SAL1 handshake; Android clients probe `/info` directly. Both read UDP metadata from `/info`, then negotiate a per-session UDP identifier and 128-bit token over the TCP `/udp` control endpoint. Audio is sent as bounded, sequenced `SAU1` datagrams (28-byte header, maximum 1200-byte datagram) over UDP port `33777`; TCP control and legacy `SAL1` audio use TCP port `33777`. Allow inbound TCP and UDP on that port in the transmitter firewall. The receiver falls back to a fresh TCP stream when UDP setup fails or audio stops while source progress continues. Browser clients continue to use HTTP/TCP `/stream`.
+
+The `/udp` response includes `audioMode` and `/stream` includes the `X-Audio-Mode` header so receivers can detect a mode change between metadata negotiation and stream establishment. These fields are optional when connecting to older transmitters.
+
+Receivers use a bounded adaptive jitter buffer, drop stale packets, conceal losses, and estimate source/sink clock drift. Desktop playback requests a 480-frame (10 ms at 48 kHz) miniaudio period and falls back to the backend default if that hint is rejected. Its PCM ring is sized to at least 960 frames and twice the reported internal period when available; diagnostics report callback frame count, ring capacity, current occupancy, underruns, and overruns. TCP transmitter and per-client queues retain about 20 ms of audio per mode under normal packet sizing (Fast: four 1024-byte packets; Balanced: two 2048-byte packets; Efficient: one 20 ms Opus packet), dropping oldest queued packets under pressure. TCP stream clients use bounded audio writes (100 ms Fast, 150 ms Balanced, 200 ms Efficient) and smaller kernel send buffers; an incomplete write closes that client so later packet bytes cannot corrupt stream framing. TCP receiver buffering is similarly bounded to about 20 ms; UDP uses its mode-specific adaptive jitter target and discards stale packets during catch-up. Desktop PCM playback resamples within ±0.5%; Opus uses libopus packet-loss concealment when available. `SAL1` remains the TCP compatibility format. An older peer without UDP metadata continues to use TCP. These software bounds do not measure device-driver, operating-system mixer, DAC, or acoustic delay; physical latency and long-duration network behavior require separate measurement.
 
 ## Repository Documentation Policy
 
@@ -120,7 +136,7 @@ Project documentation lives under `docs`:
 - `docs/README.md`: full technical reference.
 - `docs/CHANGELOG.md`: recent and staged changes.
 - `docs/PLAN.md`: planned-work checklist only.
-- `docs/BUILD.md`: command-only build reference.
+- `docs/BUILD.md`: build, validation, packaging, and GUI lifecycle reference.
 - `docs/DESIGN.md`: product GUI design requirements.
 - `docs/FIX.md`: verified code findings that remain pending or have been explicitly resolved.
 
@@ -156,8 +172,8 @@ shareaudio_cli help
 
 Command behavior:
 
-- `share` starts transmitter mode on TCP port `33777`.
-- `share` defaults to Balanced AudioMode when `--audio-mode` is omitted.
+- `share` starts transmitter mode on port `33777`; native peers negotiate UDP for live audio, with TCP control and automatic TCP audio fallback.
+- `share` defaults to Fast AudioMode, the lowest-delay mode, when `--audio-mode` is omitted.
 - `share --audio-mode fast` uses smaller PCM packets for lower latency.
 - `share --audio-mode efficient` selects the Opus/Efficient code path.
 - `share --volume-mode full` preserves the captured signal and is the default.
@@ -190,16 +206,15 @@ Removed legacy flags:
 
 The GUI uses the same Qt-free `SessionController` as the CLI. It is not a separate runtime implementation.
 
-The GUI is a single resizable Qt Widgets workspace with a global Connection Status strip, four tabs, and a persistent footer. It defaults to `1100x760` with a `1000x640` minimum. The tabs are:
+The GUI is a single resizable Qt Widgets workspace with a global Connection Status strip, five tabs, and a persistent footer. It defaults to `1100x760` with a `1000x640` minimum. The tabs are:
 
-- **Home:** exactly two grouped independent toggle controls, Server `Start`/`Stop` and Client `Connect`/`Disconnect`.
-- **Server:** transmitter configuration and controls.
-- **Client:** receiver configuration and controls.
-- **Extra:** one scrollable page with exactly three visual groups, General, Client, and Server. Complex device and monitoring controls are grouped here; Network & Hardware and Diagnostics & Help are General subsections.
+- **Home:** independent Server and Client actions and a transmitter IP field synchronized with Client.
+- **Server:** centered transmitter configuration and controls.
+- **Client:** centered receiver configuration, recent-host selection, and controls.
+- **Settings:** General, Network, and Devices groups for application details, local IPs, and device lists. Recent hosts are selected in Client.
+- **Logs:** live session metrics, event log, diagnostics copy, and help.
 
-The status strip and footer remain visible on every tab. Sharing and Receiver remain independent and can run simultaneously. Light and dark themes use the same geometry and behavior. Start/Connect actions use the same green Play treatment, Stop/Disconnect use the same red Stop treatment. `Start`, `Stop`, `Connect`, and `Disconnect` use a shared fixed width and do not resize or shift when state changes. Enter the receiver host on Client, then connect from Home. Every setting has one authoritative form label.
-
-The Server tab exposes the exact AudioMode options `Balanced (Recommended)`, `Fast (Low Latency)`, and `Efficient (Low Data)`, capture-device selection, connected-client count, current applied system-volume gain, an informational volume slider, and Windows-only `Follow system volume` and `Mute local audio`. The Client tab exposes the transmitter host, playback-device selection, and detected stream mode. The Extra tab provides local IPs, recent hosts, device lists, refresh/copy actions, live transport counters, event logs, diagnostics copy, help, and application metadata.
+The status strip and footer remain visible on every tab. Sharing and Receiver remain independent and can run simultaneously. Light and dark themes share the same layout. The Server tab provides audio mode, capture device, connected clients, system volume, Windows volume controls, and a Share action. While sharing is active, Share lets the user select a local IP and either copy its HTTP address or show a QR Code for the browser player. The Client tab provides the transmitter host, playback device, and detected stream mode. Editing the host on Home or Client immediately updates the other field.
 
 GUI behavior:
 
@@ -209,19 +224,22 @@ GUI behavior:
 - Share panel covers CLI `share`, `share --audio-mode ...`, `share --volume-mode ...`, and custom capture device selection.
 - Listen panel covers CLI `listen <host>` and custom playback device selection.
 - The GUI can run sharing and receiver sessions at the same time as independent sessions.
+- The Server Share action uses the current listening port and selected local IP. QR Codes are generated locally; devices scanning the code must be able to reach the host over the LAN.
+- The Server AudioMode selector remains available during sharing. Fast, Balanced, and Efficient can be changed in place while capture, volume controls, and the listening server remain active. Connected native receivers and compatible web receivers automatically renegotiate and resume audio; the transition may briefly interrupt playback. Efficient requires an Opus-enabled build.
 - The receiver autodetects stream mode from `SAL1` or HTTP metadata.
 - The GUI blocks self-connections like the CLI.
 - The GUI pre-selects and highlights default capture/playback devices on startup where available.
 - The GUI passes selected capture/playback devices to the shared session controller.
 - The GUI embeds `logo.ico` through Windows resources.
 - The GUI embeds `logo.png` and `logo.svg` through Qt resources and CMake AUTORCC.
+- The GUI embeds the Project Nayuki QR Code generator source and creates QR images with Qt; see `third_party/README.md` for attribution and licensing.
 - The GUI can keep running in the system tray when minimized or closed if tray mode is enabled.
 - The footer provides a runtime-only `Dark Theme`/`Light Theme` button; it changes colors without changing the active layout or sessions.
 - The footer provides application version, `Minimize to tray`, `Dark Theme` / `Light Theme`, and `Help` on every tab.
 - On Windows, the GUI synchronizes the native title bar with the selected light or dark theme through Desktop Window Manager; on Linux, the desktop environment owns the outer decoration.
 - The GUI does not display simulated CPU, latency, packet-loss, codec, interface-name, or static health values.
 - The status `State` text comes from the shared session mode: `Idle`, `Sharing`, `Connecting`, `Listening`, `Sharing + Connecting`, or `Sharing + Listening`. Errors are shown separately in `Msg`; they do not replace the session mode.
-- The `Msg` value is hidden when `last_error` is empty. The fixed `Msg:` caption remains part of the status layout.
+- The `Msg` caption and value are both hidden when `last_error` is empty.
 
 ## Portable Startup Configuration
 
@@ -388,7 +406,7 @@ PCM byte stream:
 
 ### Balanced AudioMode
 
-Balanced AudioMode is the default raw PCM mode.
+Balanced AudioMode uses larger raw PCM blocks than the default Fast mode.
 
 | Field | Value |
 | --- | --- |
@@ -481,7 +499,7 @@ Codec implementation notes:
 
 ## Native TCP Protocol
 
-Native ShareAudioLite clients use raw TCP. A transmitter sends a fixed 16-byte stream session header before any audio payload.
+Legacy and fallback native ShareAudioPC TCP clients use raw TCP. A transmitter sends a fixed 16-byte stream session header before any audio payload.
 
 ### `SAL1` Header Byte Map
 
@@ -623,8 +641,10 @@ Example JSON:
   "sampleRate": 48000,
   "channels": 2,
   "codec": "pcm",
+  "audioMode": "balanced",
   "bitrate": 128000,
-  "chunkSize": 2048
+  "chunkSize": 2048,
+  "udp": {"version": 1, "port": 33777}
 }
 ```
 
@@ -637,6 +657,12 @@ Fields:
 - `codec`: `pcm` or `opus`.
 - `bitrate`: meaningful for Opus, currently `128000`.
 - `chunkSize`: PCM chunk size, or implementation-specific value for Opus mode.
+- `audioMode`: public mode name.
+- `udp`: optional native UDP protocol version and listener port.
+
+#### `GET /udp`
+
+Negotiates a native audio session. If UDP is available, the response is JSON containing hexadecimal `session`, `token`, and `audioMode`; the TCP connection stays open for the session lifetime. An unavailable UDP listener returns HTTP 503. The receiver registers via UDP before receiving audio.
 
 #### `GET /stream`
 
@@ -650,6 +676,7 @@ Content-Type: application/octet-stream
 Connection: keep-alive
 Cache-Control: no-cache, no-store, must-revalidate
 Pragma: no-cache
+X-Audio-Mode: balanced
 ```
 
 Payload:
@@ -718,9 +745,9 @@ Socket option status:
 Stream client isolation:
 
 - Each native or HTTP stream client is registered with its own bounded send queue and worker thread.
-- The queue currently holds up to `8` packets per client.
+- The queue holds up to four Fast, two Balanced, or one Efficient packet per client.
 - A slow client no longer performs synchronous socket writes inside the broadcast loop.
-- If a client's queue is full, the newest packet for that client is skipped while other clients continue receiving data.
+- If a client's queue is full, its oldest unsent packet is discarded while other clients continue receiving data.
 - If a socket write fails, that client is closed and removed from later broadcasts.
 
 Operational network behavior:
@@ -729,7 +756,7 @@ Operational network behavior:
 - Socket broadcasting happens on `transmitter_worker_`, outside the miniaudio capture callback.
 - Slow receivers are removed on send error.
 - Receiver disconnect cleanup closes the socket and stops/resets playback pipeline objects before retrying.
-- Firewalls must allow inbound TCP on port `33777` for transmitter mode.
+- Firewalls must allow inbound TCP and UDP on port `33777` for native transmitter mode. TCP-only access supports legacy native and browser clients, but blocks UDP audio and forces current native peers to fall back to TCP.
 
 ## Transmitter Pipeline
 
@@ -738,7 +765,7 @@ Transmitter startup path:
 1. User runs `shareaudio_cli share` or clicks start in GUI.
 2. Session controller validates current state.
 3. Capture backend initializes selected/default source.
-4. TCP broadcast server binds to port `33777`.
+4. TCP broadcast server and UDP audio listener bind to port `33777`; TCP remains available if UDP cannot bind.
 5. If System VolumeMode is selected, the Core Audio worker resolves the opened endpoint and performs its first volume read.
 6. Audio capture starts.
 7. Captured PCM optionally receives system-volume gain, then enters chunking/encoding.
@@ -766,13 +793,13 @@ Packetization:
 - PCM modes use `PcmChunker`.
 - The chunker converts arbitrary callback buffer sizes into exact network chunks.
 - The Efficient code path chunks captured PCM into `3840` byte frames, initializes an Opus encoder, and wraps encoded frames with `ProtocolWriter::make_opus_packet`.
-- Transmitter queue capacity defaults to `256` packets.
+- The session transmitter queue holds four Fast, two Balanced, or one Efficient packet.
 - Queue overflow drops older data to preserve low latency.
 
 Broadcasting:
 
 - `PcmBroadcastServer` accepts multiple receiver clients.
-- Native clients receive `SAL1` before audio.
+- Native UDP clients register with a negotiated session token and receive `SAU1` datagrams. Legacy and fallback TCP clients receive `SAL1` before audio.
 - HTTP `/stream` clients receive HTTP headers and then audio without `SAL1`.
 - Disconnected clients are removed safely.
 - Stats include connected clients and transmitted byte count.
@@ -783,8 +810,8 @@ Receiver startup path:
 
 1. User runs `shareaudio_cli listen <host>` or clicks connect in GUI.
 2. Session controller validates state and rejects self-connections.
-3. Client attempts native TCP connection.
-4. Receiver reads `SAL1`, or falls back to HTTP `/info` and `/stream`.
+3. Client attempts a silent TCP SAL1 handshake, then HTTP metadata if necessary; it probes `/info` for UDP availability and negotiates UDP through `/udp`.
+4. Receiver uses UDP or falls back to a fresh TCP `SAL1` stream; compatible HTTP-only senders use `/stream`.
 5. Playback backend initializes selected/default output device.
 6. Reader loop feeds decoded PCM to jitter buffer.
 7. Playback callback drains jitter buffer to the platform audio device.
@@ -792,7 +819,7 @@ Receiver startup path:
 Connection behavior:
 
 - TCP connect timeout is 5 seconds.
-- Native receiver sends no request bytes before `SAL1` read.
+- A legacy TCP connection can remain silent until the `SAL1` header arrives. UDP loss, registration failure, and source-progress stalls trigger transport fallback as described above.
 - Read loop uses exact byte reads.
 - PCM mode reads exact packet size.
 - Opus mode reads exact 2-byte prefix and exact frame payload.
@@ -835,7 +862,7 @@ Rules:
 - The receiver stops local playback submission.
 - The receiver clears jitter/decode buffers.
 - UI state changes to Connecting.
-- The receiver retries the same host every 1.5 seconds.
+- The receiver retries the same host with exponential backoff from 50 ms to 1 second.
 - On reconnect, the receiver re-runs metadata negotiation.
 - A new `SAL1` header or fresh `/info` metadata is required before playback resumes.
 
@@ -1079,10 +1106,10 @@ Compatibility matrix:
 
 | Sender | Receiver | Stream type | Expected behavior |
 | --- | --- | --- | --- |
-| Desktop | Desktop | PCM; Opus code path present | Native TCP with `SAL1`. |
-| Android | Android | PCM/Opus | Native TCP with `SAL1` where implemented. |
-| Desktop | Android | PCM/Opus | Desktop server exposes native `SAL1` and HTTP `/info` + `/stream`. |
-| Android | Desktop | PCM/Opus | Desktop receiver performs native probe, then HTTP fallback. |
+| Desktop | Desktop | PCM/Opus | Native UDP with SAL1 or HTTP/TCP fallback. |
+| Android | Android | PCM/Opus | Native UDP with SAL1 or HTTP/TCP fallback. |
+| Desktop | Android | PCM/Opus | Native UDP with SAL1 or HTTP/TCP fallback. |
+| Android | Desktop | PCM/Opus | Native UDP with SAL1 or HTTP/TCP fallback. |
 | Desktop | Browser | Fast/Balanced PCM | Browser opens `/`, reads `/info`, and consumes `/stream`. Efficient/Opus is rejected by the browser page. |
 | Android | Browser | Fast/Balanced PCM where Android serves equivalent HTTP | Browser opens `/`, reads `/info`, and consumes `/stream`. |
 
@@ -1105,6 +1132,8 @@ Automated tests cover:
 - recent device storage load/save/clear;
 - local IP detection;
 - TCP loopback integration;
+- UDP packet vectors, adaptive jitter/loss/reordering, clock estimation and PCM correction;
+- authenticated UDP loopback, expiry, transport fallback, bounded TCP writes, and stream mode changes;
 - broadcast server header-before-audio behavior;
 - CLI command behavior for new commands;
 - CLI behavior for removed legacy flags;
@@ -1131,7 +1160,7 @@ Automated tests cover:
 Receiver cannot connect:
 
 - Confirm transmitter and receiver are on the same LAN.
-- Confirm transmitter firewall allows inbound TCP `33777`.
+- Confirm transmitter firewall allows inbound TCP and UDP `33777`.
 - Confirm the receiver is not trying to connect to its own local IP.
 - Check that the transmitter is in sharing mode.
 
@@ -1191,29 +1220,31 @@ The initial project prompt proposed a C#/.NET/WinUI or WPF Windows application u
 | Status strip | Local IP | Shows the first local address and `(+N more)` for additional addresses, or `No IP found`. |
 | Status strip | Port | Shows the active/default TCP port, normally `33777`. |
 | Status strip | Receiver | Shows the receiver host with `(Connecting)` or `(Listening)` while active; otherwise `-`. |
-| Status strip | Msg | Displays `last_error` in the error color when present. Its value widget is hidden when there is no error. |
+| Status strip | Msg | Displays `last_error` in the error color when present. Its caption and value are hidden when there is no error. |
 | Server | Start/Stop | Starts or stops transmission with the selected AudioMode, capture device, and VolumeMode. Sharing and receiving remain independent. |
-| Server | AudioMode | Selects Balanced (Recommended), Fast (Low Latency), or Efficient (Low Data). Efficient requires libopus. |
+| Server | AudioMode | Selects Fast (Recommended), Balanced, or Efficient (Low Data). Efficient requires libopus. |
 | Server | Capture Device | Selects the capture/loopback source. The refresh button repopulates capture and playback devices. |
 | Server | Follow system volume | Windows-only toggle between System and Full VolumeMode; it remains changeable during sharing. |
 | Server | Mute local audio | Windows-only endpoint mute while remote streaming continues; mutually exclusive with system-volume tracking. |
 | Client | Transmitter IP | Accepts an IP/hostname; empty input is rejected before connecting. Disabled while listening. |
 | Client | Connect/Disconnect | Starts or stops the receiver, which detects SAL1 or HTTP metadata and displays the detected mode. |
 | Client | Playback Device | Selects the playback output and locks it while listening. |
-| Extra / Network & Hardware | IP and recent-host lists | Refreshes local addresses, copies a selected IP, and double-clicks a recent transmitter into the host field without starting a session. |
-| Extra / Network & Hardware | Audio Devices | Lists capture sources and playback speakers; refresh updates both lists and selectors. |
-| Extra / Diagnostics & Help | Counters/logs | Shows runtime bytes, packets, dropped packets, jitter-buffer bytes, underruns, and controller event logs. |
-| Extra / Diagnostics & Help | Copy Diagnostics | Copies version, state, modes, gain/tracking, mute state, host, counters, IPs, errors, and logs. |
+| Server | Share | While transmitting, selects a local IP and copies its browser URL or shows an offline-generated QR Code. |
+| Client | Recent hosts | Selecting a saved host fills the synchronized transmitter IP. |
+| Settings / Network | Local IPs | Refreshes local addresses and copies the selected IP. |
+| Settings / Network & Hardware | Audio Devices | Lists capture sources and playback speakers; refresh updates both lists and selectors. |
+| Logs / Diagnostics & Help | Counters/logs | Shows runtime bytes, packets, dropped packets, jitter-buffer bytes, underruns, and controller event logs. |
+| Logs / Diagnostics & Help | Copy Diagnostics | Copies version, state, modes, gain/tracking, mute state, host, counters, IPs, errors, and logs. |
 | Footer/tray | Tray, theme, help | Tray mode hides on minimize/close; theme toggles only for the current process; Help opens a compact dialog with a clickable link to the official GitHub project page. |
 
-Session-mode precedence is combined sharing/listening, sharing, connecting, listening, then idle. `last_error` is rendered independently in `Msg` and does not replace the session mode. The transmitter and receiver remain independent controls across the Home, Server, and Client tabs; Extra provides the shared complex settings and monitoring subsections.
+Session-mode precedence is combined sharing/listening, sharing, connecting, listening, then idle. `last_error` is rendered independently in `Msg` and does not replace the session mode. The transmitter and receiver remain independent controls across the Home, Server, and Client tabs; Settings provides network and device information, while Logs provides monitoring and diagnostics.
 
 #### CLI command and output contract
 
 | Command | Options | Behavior |
 | --- | --- | --- |
-| `share` | `--audio-mode balanced|fast|efficient`, `--volume-mode full|system`, `--device <id>`/`-d <id>`, optional `--background` | Acquires the single-instance lock, prints local IPs, starts TCP `33777`, waits for Enter or an instance-stop request, then prints packets, dropped packets, and bytes sent. |
-| `listen <host>` | `--device <id>`/`-d <id>`, optional `--background` | Connects/reconnects, detects SAL1 or HTTP mode, and prints received bytes, played bytes, and underruns when stopped. |
+| `share` | `--audio-mode balanced|fast|efficient`, `--volume-mode full|system`, `--device <id>`/`-d <id>`, optional `--background` | Acquires the single-instance lock, prints local IPs, starts the TCP and UDP listeners on `33777`, waits for Enter or an instance-stop request, then prints packets, dropped packets, and bytes sent. |
+| `listen <host>` | `--device <id>`/`-d <id>`, optional `--background` | Connects/reconnects, negotiates UDP with TCP fallback, and prints received bytes, played bytes, and underruns when stopped. |
 | `status` | none | Prints `running (PID N)` or `stopped` without interrupting the active session. |
 | `stop` | none | Requests graceful stop, waits up to five seconds, then may terminate an unresponsive verified ShareAudio process. |
 | `devices` | none | Prints capture devices followed by playback devices, including id, name, and `(default)` when applicable. |

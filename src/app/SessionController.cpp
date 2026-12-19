@@ -2,10 +2,13 @@
 
 #include "audio/AudioAbstractions.h"
 #include "audio/MiniaudioBackend.h"
+#include "audio/SourceClockEstimator.h"
+#include "network/UdpAudioClient.h"
 #include "platform/LocalIp.h"
 #include "platform/SystemVolume.h"
 #include "protocol/Protocol.h"
 #include "protocol/HttpChunkSize.h"
+#include "protocol/AdaptiveUdpJitter.h"
 
 #include <algorithm>
 #include <cctype>
@@ -78,6 +81,7 @@ std::unique_ptr<IAudioPlayback> SessionController::make_playback() const
 
 Result<void> SessionController::start_sharing(AudioMode mode, std::string capture_device_id, VolumeMode volume_mode)
 {
+    std::scoped_lock sharing_lock(sharing_mutex_);
     if (!audio_mode_supported(mode)) {
         return Result<void>::failure(make_error(ErrorCode::NotSupported, "Unsupported audio mode."));
     }
@@ -123,10 +127,14 @@ Result<void> SessionController::start_sharing(AudioMode mode, std::string captur
     const VolumeMode effective_volume_mode = volume_mode == VolumeMode::System && system_volume_supported()
         ? VolumeMode::System
         : VolumeMode::Full;
-    // Queue cap only bounds worst-case backlog when a sink stalls (steady state is
-    // near-empty); 256 packets ~ 2.7 s max, large enough to absorb bursts without
-    // adding steady-state delay.
-    auto transmitter = std::make_unique<PcmTransmitterPipeline>(mode, 256, effective_volume_mode);
+    const std::size_t queue_packets = mode == AudioMode::Fast ? 4 : (mode == AudioMode::Balanced ? 2 : 1);
+    auto transmitter = std::make_unique<PcmTransmitterPipeline>(mode, queue_packets, effective_volume_mode);
+    auto configured = transmitter->set_audio_mode(mode, queue_packets);
+    if (!configured.ok()) {
+        server->stop();
+        stop_sharing();
+        return configured;
+    }
     auto* transmitter_ptr = transmitter.get();
     auto* server_ptr = server.get();
 
@@ -153,17 +161,7 @@ Result<void> SessionController::start_sharing(AudioMode mode, std::string captur
         system_volume_tracking_.store(SystemVolumeTrackingState::Disabled, std::memory_order_relaxed);
     }
 
-    transmitter_running_ = true;
-    transmitter_worker_ = std::thread([this, transmitter_ptr, server_ptr] {
-        while (transmitter_running_) {
-            std::vector<std::uint8_t> packet;
-            if (transmitter_ptr->try_pop_packet(packet)) {
-                server_ptr->broadcast(packet);
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-        }
-    });
+    start_transmitter_worker(transmitter_ptr, server_ptr);
 
     auto start_capture = capture_->start([transmitter_ptr](std::span<const std::uint8_t> pcm) {
         transmitter_ptr->on_captured_pcm(pcm);
@@ -178,8 +176,33 @@ Result<void> SessionController::start_sharing(AudioMode mode, std::string captur
     return Result<void>::success();
 }
 
+void SessionController::start_transmitter_worker(PcmTransmitterPipeline* transmitter_ptr, PcmBroadcastServer* server_ptr)
+{
+    transmitter_running_ = true;
+    transmitter_worker_ = std::thread([this, transmitter_ptr, server_ptr] {
+        std::vector<std::uint8_t> packet;
+        auto next_metrics = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (transmitter_ptr->wait_for_packet(packet, transmitter_running_)) {
+            server_ptr->broadcast(packet);
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_metrics) {
+                const auto transmitter_stats = transmitter_ptr->stats();
+                const auto server_stats = server_ptr->stats();
+                add_log("Transmit stats queued=" + std::to_string(transmitter_stats.queued_packets)
+                    + " produced=" + std::to_string(transmitter_stats.packets_produced)
+                    + " dropped=" + std::to_string(transmitter_stats.dropped_packets + server_stats.dropped_packets)
+                    + " clients=" + std::to_string(server_stats.connected_clients)
+                    + " bytes=" + std::to_string(server_stats.bytes_sent));
+                next_metrics = now + std::chrono::seconds(5);
+            }
+        }
+    });
+
+}
+
 Result<void> SessionController::stop_sharing()
 {
+    std::scoped_lock sharing_lock(sharing_mutex_);
     std::unique_ptr<IAudioCapture> capture;
     std::unique_ptr<PcmBroadcastServer> server;
     std::unique_ptr<PcmTransmitterPipeline> transmitter;
@@ -204,6 +227,9 @@ Result<void> SessionController::stop_sharing()
     }
 
     transmitter_running_ = false;
+    if (transmitter) {
+        transmitter->wake_waiter();
+    }
     stop_volume_monitor();
     if (capture) {
         capture->stop();
@@ -227,7 +253,7 @@ Result<void> SessionController::stop_sharing()
         const auto server_stats = server->stats();
         completed.connected_clients = server_stats.connected_clients;
         completed.bytes_sent = server_stats.bytes_sent;
-        completed.dropped_packets = server_stats.dropped_clients;
+        completed.dropped_packets = server_stats.dropped_packets;
     }
     if (transmitter) {
         const auto transmitter_stats = transmitter->stats();
@@ -256,8 +282,53 @@ Result<void> SessionController::stop_sharing()
     return Result<void>::success();
 }
 
+Result<void> SessionController::set_audio_mode(AudioMode mode)
+{
+    std::scoped_lock sharing_lock(sharing_mutex_);
+    if (!audio_mode_supported(mode)) {
+        return Result<void>::failure(make_error(ErrorCode::NotSupported, "Unsupported audio mode."));
+    }
+#if !SHAREAUDIO_HAS_LIBOPUS
+    if (mode == AudioMode::Efficient) {
+        return Result<void>::failure(make_error(ErrorCode::NotSupported, "Efficient AudioMode requires a libopus-enabled build."));
+    }
+#endif
+    AudioMode previous;
+    {
+        std::scoped_lock lock(mutex_);
+        previous = config_.transmitter.mode;
+        if (!sharing_active_ || previous == mode) {
+            config_.transmitter.mode = mode;
+            if (receiver_mode_ == SessionMode::Idle) config_.receiver.mode = mode;
+            return Result<void>::success();
+        }
+    }
+
+    // The audio callback and volume monitor keep their existing pipeline pointer.
+    transmitter_running_ = false;
+    transmitter_->wake_waiter();
+    if (transmitter_worker_.joinable()) transmitter_worker_.join();
+    const auto queue_packets = [](AudioMode value) -> std::size_t {
+        return value == AudioMode::Fast ? 4 : (value == AudioMode::Balanced ? 2 : 1);
+    };
+    auto result = transmitter_->set_audio_mode(mode, queue_packets(mode));
+    if (result.ok()) {
+        result = server_->set_audio_mode(mode);
+        if (!result.ok()) (void)transmitter_->set_audio_mode(previous, queue_packets(previous));
+    }
+    if (result.ok()) {
+        std::scoped_lock lock(mutex_);
+        config_.transmitter.mode = mode;
+        if (receiver_mode_ == SessionMode::Idle) config_.receiver.mode = mode;
+        add_log_locked("Audio mode changed to " + to_string(mode) + ". Clients can reconnect automatically.");
+    }
+    start_transmitter_worker(transmitter_.get(), server_.get());
+    return result;
+}
+
 Result<void> SessionController::set_volume_mode(VolumeMode volume_mode)
 {
+    std::scoped_lock sharing_lock(sharing_mutex_);
     if (!volume_mode_supported(volume_mode)) {
         return Result<void>::failure(make_error(ErrorCode::NotSupported, "Unsupported volume mode."));
     }
@@ -325,6 +396,7 @@ Result<void> SessionController::set_volume_mode(VolumeMode volume_mode)
 
 Result<void> SessionController::set_local_audio_muted(bool muted)
 {
+    std::scoped_lock sharing_lock(sharing_mutex_);
     if (muted && !system_volume_supported()) {
         return Result<void>::failure(make_error(ErrorCode::NotSupported, "Local audio mute is supported on Windows only."));
     }
@@ -408,6 +480,8 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
     listener_stop_requested_ = false;
     listener_worker_ = std::thread([this, host = std::move(host), playback_device_id = std::move(playback_device_id)] {
         int retry_attempt = 0;
+        bool force_tcp = false;
+        std::optional<AudioMode> last_mode;
         // Short exponential backoff (50..1000 ms) so a dropped connection recovers
         // fast instead of always waiting ~1.5 s per attempt.
         auto wait_for_retry = [&retry_attempt, this] {
@@ -423,8 +497,10 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
             }
             state_changed_.notify_all();
 
-            auto connected = TcpSocket::connect_to(host, config_.receiver.port);
+            const auto cancelled = [this] { return listener_stop_requested_.load(); };
+            auto connected = TcpSocket::connect_to(host, config_.receiver.port, cancelled);
             if (!connected.ok()) {
+                if (listener_stop_requested_) break;
                 set_error("Connection failed: " + connected.error().message + ". Retrying...");
                 wait_for_retry();
                 continue;
@@ -452,9 +528,13 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
 
             if (!is_native) {
                 socket->close();
-                auto info_conn = TcpSocket::connect_to(host, config_.receiver.port);
+                auto info_conn = TcpSocket::connect_to(host, config_.receiver.port, cancelled);
                 if (info_conn.ok()) {
                     auto info_socket = std::make_shared<TcpSocket>(std::move(info_conn.value()));
+                    {
+                        std::scoped_lock lock(mutex_);
+                        receiver_socket_ = info_socket;
+                    }
                     std::string req = "GET /info HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
                     auto sent = info_socket->send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
                     if (sent.ok()) {
@@ -520,8 +600,14 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                         }
                     }
                     info_socket->close();
+                    {
+                        std::scoped_lock lock(mutex_);
+                        if (receiver_socket_ == info_socket) receiver_socket_.reset();
+                    }
                 }
             }
+
+            if (listener_stop_requested_) break;
 
             if (!is_native && !http_parse_success) {
                 set_error("Failed to parse stream metadata (SAL1 or HTTP /info). Retrying...");
@@ -530,9 +616,65 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 continue;
             }
 
-            if (is_http) {
-                auto stream_conn = TcpSocket::connect_to(host, config_.receiver.port);
+            std::unique_ptr<UdpAudioClient> udp_client;
+            if (last_mode && *last_mode != header.mode) force_tcp = false;
+            last_mode = header.mode;
+            if (!force_tcp && !listener_stop_requested_) {
+                udp_client = UdpAudioClient::connect(host, config_.receiver.port, header.codec, cancelled,
+                    [this](std::shared_ptr<TcpSocket> active_socket) {
+                        std::scoped_lock lock(mutex_);
+                        receiver_socket_ = std::move(active_socket);
+                    }, header.mode);
+                if (listener_stop_requested_) {
+                    socket->close();
+                    break;
+                }
+                if (udp_client) {
+                    socket->close();
+                    socket = udp_client->control();
+                    std::scoped_lock lock(mutex_);
+                    receiver_socket_ = socket;
+                    add_log_locked("Receiving audio over UDP.");
+                } else {
+                    force_tcp = true;
+                    add_log("UDP unavailable; using TCP.");
+                    if (is_native) {
+                        socket->close();
+                        auto fresh = TcpSocket::connect_to(host, config_.receiver.port, cancelled);
+                        if (!fresh.ok()) {
+                            if (listener_stop_requested_) break;
+                            set_error("TCP fallback connection failed: " + fresh.error().message);
+                            wait_for_retry();
+                            continue;
+                        }
+                        socket = std::make_shared<TcpSocket>(std::move(fresh.value()));
+                        {
+                            std::scoped_lock lock(mutex_);
+                            receiver_socket_ = socket;
+                        }
+                        auto fresh_header = socket->receive_with_timeout(ProtocolWriter::stream_header_size, 1000);
+                        if (!fresh_header.ok()) {
+                            set_error("TCP fallback header unavailable.");
+                            socket->close();
+                            wait_for_retry();
+                            continue;
+                        }
+                        auto parsed = ProtocolReader::parse_stream_header(fresh_header.value());
+                        if (!parsed.ok()) {
+                            set_error("TCP fallback header invalid.");
+                            socket->close();
+                            wait_for_retry();
+                            continue;
+                        }
+                        header = parsed.value();
+                    }
+                }
+            }
+
+            if (is_http && !udp_client) {
+                auto stream_conn = TcpSocket::connect_to(host, config_.receiver.port, cancelled);
                 if (!stream_conn.ok()) {
+                    if (listener_stop_requested_) break;
                     set_error("HTTP stream connection failed: " + stream_conn.error().message + ". Retrying...");
                     wait_for_retry();
                     continue;
@@ -572,6 +714,16 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                     wait_for_retry();
                     continue;
                 }
+                const auto mode_header = http_res.find("\r\nX-Audio-Mode: ");
+                if (mode_header != std::string::npos) {
+                    const auto start = mode_header + sizeof("\r\nX-Audio-Mode: ") - 1;
+                    const auto end = http_res.find("\r\n", start);
+                    if (parse_audio_mode(http_res.substr(start, end - start)) != header.mode) {
+                        socket->close();
+                        wait_for_retry();
+                        continue;
+                    }
+                }
             }
 
             if (header.codec != StreamCodec::PcmS16Le && header.codec != StreamCodec::Opus) {
@@ -588,9 +740,9 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 break; // Fatal error: do not retry
             }
 
-            // Jitter capacity = 8 packets (~85 ms Balanced, ~4 Opus frames): enough to
-            // hide network jitter without adding avoidable playback latency.
-            auto receiver = std::make_unique<PcmReceiverPipeline>(*playback, header.packet_size * 8, header.mode);
+            const auto jitter_capacity = header.codec == StreamCodec::Opus ? Defaults::opus_pcm_frame_bytes
+                : Defaults::fast_packet_bytes * 4;
+            auto receiver = std::make_unique<PcmReceiverPipeline>(*playback, jitter_capacity, header.mode);
             auto start_playback = receiver->start();
             if (!start_playback.ok()) {
                 set_error("Playback start failed: " + start_playback.error().message);
@@ -605,6 +757,7 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
                 detected_mode_ = header.mode;
                 has_detected_mode_ = true;
                 receiver_mode_ = SessionMode::Listening;
+                last_error_.clear();
                 config_.receiver.mode = header.mode;
                 add_log_locked("Listening session started.");
             }
@@ -617,9 +770,61 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
 
             const auto packet_size = static_cast<std::size_t>(header.packet_size);
             bool connection_lost = false;
+            std::optional<AdaptiveUdpJitter> udp_jitter;
+            if (udp_client) udp_jitter.emplace(header.mode);
+            SourceClockEstimator tcp_clock;
+            std::uint64_t tcp_frames = 0;
+            auto next_metrics = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (!listener_stop_requested_) {
+                const auto metrics_now = std::chrono::steady_clock::now();
+                if (metrics_now >= next_metrics) {
+                    std::scoped_lock lock(mutex_);
+                    if (receiver_) {
+                        const auto stats = receiver_->stats();
+                        const auto source_ratio = udp_jitter ? udp_jitter->clock_ratio() : tcp_clock.ratio();
+                        std::string message = std::string("Audio stats transport=") + (udp_client ? "UDP" : "TCP")
+                            + " sourceRatio=" + std::to_string(source_ratio)
+                            + " playbackRatio=" + std::to_string(stats.playback.clock_ratio)
+                            + " playbackFrames=" + std::to_string(stats.playback.buffered_frames)
+                            + " playbackCapacityFrames=" + std::to_string(stats.playback.buffer_capacity_frames)
+                            + " callbackPeriodFrames=" + std::to_string(stats.playback.callback_period_frames)
+                            + " underruns=" + std::to_string(stats.playback.underruns)
+                            + " overruns=" + std::to_string(stats.playback.overruns);
+                        if (udp_jitter) {
+                            message += " jitterTargetUs=" + std::to_string(
+                                std::chrono::duration_cast<std::chrono::microseconds>(udp_jitter->target_delay()).count())
+                                + " jitterPackets=" + std::to_string(udp_jitter->pending_packets())
+                                + " dropped=" + std::to_string(udp_jitter->dropped_packets())
+                                + " concealed=" + std::to_string(udp_jitter->concealed_packets());
+                        }
+                        add_log_locked(message);
+                    }
+                    next_metrics = metrics_now + std::chrono::seconds(5);
+                }
                 std::vector<std::uint8_t> raw_payload;
-                if (header.codec == StreamCodec::Opus) {
+                bool concealed = false;
+                std::size_t udp_frames = 0;
+                if (udp_client) {
+                    auto received_packet = udp_client->receive();
+                    if (!received_packet.ok()) {
+                        if (!listener_stop_requested_) {
+                            set_error("UDP connection lost; switching to TCP: " + received_packet.error().message);
+                            force_tcp = true;
+                            connection_lost = true;
+                        }
+                        break;
+                    }
+                    const auto now = AdaptiveUdpJitter::Clock::now();
+                    if (received_packet.value()) udp_jitter->push(std::move(*received_packet.value()), now);
+                    auto frame = udp_jitter->pop(now);
+                    if (!frame) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        continue;
+                    }
+                    concealed = frame->concealed;
+                    udp_frames = frame->frames;
+                    raw_payload = std::move(frame->payload);
+                } else if (header.codec == StreamCodec::Opus) {
                     // Read 2-byte length prefix
                     auto length_bytes = socket->receive_exact(2);
                     if (!length_bytes.ok()) {
@@ -659,11 +864,18 @@ Result<void> SessionController::start_listening(std::string host, std::string pl
 
                 Result<void> received = Result<void>::success();
                 Result<void> pumped = Result<void>::success();
+                if (!udp_client) {
+                    tcp_frames += header.codec == StreamCodec::Opus ? Defaults::opus_frame_size_samples
+                        : raw_payload.size() / (Defaults::channel_count * Defaults::bytes_per_sample);
+                    tcp_clock.observe(tcp_frames, SourceClockEstimator::Clock::now());
+                }
                 {
                     std::scoped_lock lock(mutex_);
                     if (receiver_) {
-                        received = receiver_->receive_pcm(raw_payload);
-                        std::size_t play_bytes = (header.codec == StreamCodec::Opus) ? Defaults::opus_pcm_frame_bytes : packet_size;
+                        if (playback_) playback_->set_clock_ratio(udp_jitter ? udp_jitter->clock_ratio() : tcp_clock.ratio());
+                        received = concealed ? receiver_->receive_silence(udp_frames) : receiver_->receive_pcm(raw_payload);
+                        std::size_t play_bytes = concealed ? udp_frames * Defaults::channel_count * Defaults::bytes_per_sample
+                            : (header.codec == StreamCodec::Opus) ? Defaults::opus_pcm_frame_bytes : raw_payload.size();
                         pumped = receiver_->pump_playback(play_bytes);
                     }
                 }
@@ -795,11 +1007,12 @@ SessionStatus SessionController::status_snapshot() const
         const auto server_stats = server_->stats();
         status.connected_clients = server_stats.connected_clients;
         status.bytes_sent = server_stats.bytes_sent;
-        status.dropped_packets = server_stats.dropped_clients;
+        status.dropped_packets = server_stats.dropped_packets;
     }
     if (transmitter_) {
         const auto transmitter_stats = transmitter_->stats();
         status.packets_produced = transmitter_stats.packets_produced;
+        status.transmitter_queued_packets = transmitter_stats.queued_packets;
         status.dropped_packets += transmitter_stats.dropped_packets;
     }
     if (receiver_) {

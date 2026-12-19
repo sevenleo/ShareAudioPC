@@ -14,6 +14,49 @@ The format follows a simple staged log.
 
 ## [Unreleased]
 
+-c Refresh current desktop documentation
+- Synchronized the protocol, GUI, test coverage, and build references with current implementation.
+- Documented the PowerShell build driver and updated the pending manual validation checklist.
+
+-c Automate desktop build lifecycle
+- Added a PowerShell build driver invoked by build.bat to configure, compile, isolate tests, install, smoke-check the CLI, report the package directory, and reopen a previously running GUI.
+
+-c Add QR code sharing
+- Added Server sharing controls to copy the selected local IP URL or display its QR Code.
+- Embedded Project Nayuki QR Code generator v1.8.0 under its MIT license and rendered QR images with Qt.
+- Updated the application version to 1.6.0.
+
+-c Refine desktop visual design
+- Refined the five-tab workspace, added interface icons, and improved Windows error text rendering.
+- Updated the application version to 1.5.1.
+
+-c Redesign desktop workspace
+- Redesigned the desktop workspace with synchronized Home controls and separate Settings and Logs tabs.
+- Updated the application version to 1.5.0.
+
+-c Switch audio modes while sharing
+- Change Fast, Balanced, or Efficient without stopping capture or the server. Receivers reconnect automatically and renegotiate the stream format.
+- Updated the application version to 1.4.0.
+
+-c Bound desktop audio backlog
+- Reduced per-mode TCP queues and Opus receive backlog, bounded stalled stream writes, requested a 10 ms playback period with hardware fallback, and exposed callback and ring-buffer metrics.
+
+-c Bound hybrid transport tests
+- Replaced indefinite reads with bounded waits, covered UDP payload ordering and stale-session expiry, and made hostname resolution cancellable.
+
+-c Add native UDP audio transport
+- Added authenticated `SAU1` UDP sessions for desktop and Android native peers with automatic TCP fallback.
+- Added adaptive jitter buffering, clock drift correction, and transport diagnostics for native playback.
+- Kept browser HTTP streaming and legacy `SAL1` TCP compatibility.
+
+-c Prepare UDP audio packet format
+- Added validation and shared test vectors for the UDP audio packet format.
+
+-c Reduce live audio buffering
+- Bounded capture and playback backlog, retaining recent audio for slow receivers.
+- Selected Fast as the default transmitter mode.
+- Updated the application version to 1.3.0.
+
 -c Configure final artifact output
 - Added a configurable portable package destination read at install time.
 - Updated the application version to 1.2.0.

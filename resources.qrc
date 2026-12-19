@@ -2,5 +2,27 @@
 <qresource>
     <file>icon/logo.png</file>
     <file>icon/logo.svg</file>
+
+    <file>icon/ui/home.svg</file>
+    <file>icon/ui/server.svg</file>
+    <file>icon/ui/client.svg</file>
+    <file>icon/ui/settings.svg</file>
+    <file>icon/ui/logs.svg</file>
+    <file>icon/ui/network.svg</file>
+    <file>icon/ui/link.svg</file>
+    <file>icon/ui/play.svg</file>
+    <file>icon/ui/stop.svg</file>
+    <file>icon/ui/help.svg</file>
+    <file>icon/ui/refresh.svg</file>
+    <file>icon/ui/copy.svg</file>
+    <file>icon/ui/audio.svg</file>
+    <file>icon/ui/theme.svg</file>
+    <file>icon/ui/tray.svg</file>
+
+    <file>icon/ui/play-white.svg</file>
+    <file>icon/ui/link-white.svg</file>
+    <file>icon/ui/stop-white.svg</file>
+    <file>icon/ui/chevron.svg</file>
+    <file>icon/ui/share.svg</file>
 </qresource>
 </RCC>

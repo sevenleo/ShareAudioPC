@@ -17,7 +17,7 @@ Set `CUSTOM_RELEASE_FOLDER` in the project-root `.env` to the final package dire
   - `qt6/Tools/mingw1310_64`;
   - `qt6/6.6.3/mingw_64`.
 - Dependencies already available locally because the presets set `FETCHCONTENT_UPDATES_DISCONNECTED=ON`.
-- No running GUI or CLI in the destination directory when the install step replaces executables.
+- Windows PowerShell, used by `build.bat` through `build.ps1` to manage the build and GUI lifecycle.
 
 ## Recommended One-Command Build
 
@@ -27,14 +27,15 @@ From the repository root:
 build.bat
 ```
 
-`build.bat` performs these steps in order and stops on the first failure:
+`build.bat` defaults to release and also accepts `release`, `debug`, and `--help`. It performs these steps in order and stops on the first failure:
 
-1. Configures the `windows-release` preset.
-2. Builds all enabled targets.
-3. Creates an isolated test `APPDATA` directory under `build/windows-release/test-appdata`.
-4. Runs CTest with that isolated state so a normal user session does not interfere with single-instance tests.
-5. Installs the portable package into the selected destination.
-6. Runs the installed CLI help as a final executable smoke check.
+1. Requests normal shutdown of an existing desktop GUI, including a tray instance.
+2. Configures the selected Windows preset and compiles with up to four parallel jobs.
+3. Runs CTest with isolated `APPDATA` under the preset's build directory.
+4. Installs the portable package into the selected destination and runs the installed CLI help as a smoke check.
+5. Relaunches the GUI only if it was running before the build.
+
+Success returns exit code `0` and prints `[SUCCESS]` and `PACKAGE_DIR=<absolute path>`. Failure returns a nonzero exit code and identifies the failed step. If an older GUI does not respond to the shutdown event, use Exit from its tray menu, retry the build, and reopen the installed GUI after success if it was initially running.
 
 ## Manual PowerShell
 
@@ -58,7 +59,13 @@ cmake --install build/windows-release --config Release
 
 ## Debug Build
 
-The debug preset installs to `release-debug` and otherwise enables the same major targets and Opus support:
+The debug preset defaults to `release-debug` and otherwise enables the same major targets and Opus support:
+
+```bat
+build.bat debug
+```
+
+Manual equivalent:
 
 ```powershell
 cmake --preset windows-debug
@@ -76,6 +83,7 @@ cmake --install build/windows-debug --config Debug
 | `shareaudio_cli` | Console transmitter/receiver and instance-control commands. |
 | `shareaudio_gui` | Qt Widgets desktop application. |
 | `shareaudio_tests` | Assert-style automated verification executable registered with CTest. |
+| `shareaudio_udp_peer` | Test-only native transport peer used by Android cross-platform unit tests. |
 
 ## Portable `release` Contents
 
@@ -87,12 +95,6 @@ The install script excludes libopus development headers/libraries from the porta
 
 The Windows single-instance implementation stores PID/control state under the application data environment and uses named mutexes/events. Running CTest against the normal user `APPDATA` while ShareAudioPC is open can make the three single-instance expectations fail even when the compiled code is unchanged. The commands above isolate `APPDATA` to make the test state deterministic. They do not terminate a running GUI automatically.
 
-## Installation Failure Because The GUI Is Open
+## Running GUI During A Build
 
-If CMake reports that the installed `shareaudio_gui.exe` cannot be replaced, close ShareAudioPC normally, including any tray instance, and rerun only:
-
-```powershell
-cmake --install build/windows-release --config Release
-```
-
-Do not force-terminate the GUI during packaging because an active local endpoint mute or audio session should be allowed to run its normal cleanup path.
+The build script requests normal shutdown before compilation so active audio sessions and endpoint mute state can run their cleanup path. Older GUI versions may require manual exit through the tray menu. After a successful build/install, it restarts the GUI only when an instance was running before the build. It never force-terminates it.

@@ -24,6 +24,23 @@ struct StreamHeader {
     std::uint32_t packet_size { Defaults::balanced_packet_bytes };
 };
 
+struct UdpAudioPacket {
+    StreamCodec codec { StreamCodec::PcmS16Le };
+    std::uint64_t session_id {};
+    std::uint32_t sequence {};
+    std::uint32_t timestamp {};
+    std::uint16_t frame_count {};
+    std::vector<std::uint8_t> payload;
+};
+
+class UdpAudioProtocol {
+public:
+    static constexpr std::size_t header_size = 28;
+    static constexpr std::size_t max_datagram_size = 1200;
+    static Result<std::vector<std::uint8_t>> encode(const UdpAudioPacket& packet);
+    static Result<UdpAudioPacket> decode(std::span<const std::uint8_t> bytes);
+};
+
 class ProtocolWriter {
 public:
     static constexpr std::size_t stream_header_size = 16;

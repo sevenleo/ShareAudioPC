@@ -2,13 +2,16 @@
 
 #include "audio/IAudioCapture.h"
 #include "audio/IAudioPlayback.h"
+#include "audio/PcmRateBuffer.h"
 
 #if SHAREAUDIO_ENABLE_MINIAUDIO
 #include <miniaudio.h>
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <deque>
+#include <memory>
 #include <mutex>
 
 namespace shareaudio {
@@ -55,6 +58,7 @@ public:
     Result<void> initialize(const AudioFormat& format, std::string device_id) override;
     Result<void> start() override;
     Result<void> submit(std::span<const std::uint8_t> pcm) override;
+    void set_clock_ratio(double ratio) override;
     void stop() override;
     void shutdown() override;
     [[nodiscard]] std::vector<AudioDevice> devices() const override;
@@ -66,16 +70,22 @@ private:
     void fill_output(void* output, ma_uint32 frame_count);
     Result<void> ensure_context();
     Result<ma_device_id> find_device_id(const std::string& id) const;
+    void shutdown_locked();
 
+    mutable std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
     ma_context context_ {};
     ma_device device_ {};
     bool context_initialized_ {};
-    bool device_initialized_ {};
+    std::atomic_bool device_initialized_ { false };
     AudioFormat format_;
     std::string device_id_;
-    std::deque<std::uint8_t> buffer_;
-    std::size_t max_buffer_bytes_ {};
+    std::unique_ptr<PcmRateBuffer> buffer_;
+    double source_clock_ratio_ { 1.0 };
+    double sink_clock_ratio_ { 1.0 };
+    std::chrono::steady_clock::time_point clock_anchor_ {};
+    std::uint64_t output_frames_ {};
+    std::uint64_t anchor_frames_ {};
     AudioStats stats_;
 };
 

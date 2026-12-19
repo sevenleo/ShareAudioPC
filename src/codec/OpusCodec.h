@@ -29,6 +29,7 @@ public:
     ~OpusDecoder();
     Result<void> initialize(const AudioFormat& format);
     Result<std::vector<std::uint8_t>> decode(std::span<const std::uint8_t> frame);
+    Result<std::vector<std::uint8_t>> conceal(std::size_t frame_count);
 
 private:
     AudioFormat format_;

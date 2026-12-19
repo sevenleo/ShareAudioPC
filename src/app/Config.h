@@ -51,7 +51,7 @@ struct NetworkConfig {
 };
 
 struct TransmitterConfig {
-    AudioMode mode { AudioMode::Balanced };
+    AudioMode mode { AudioMode::Fast };
     VolumeMode volume_mode { VolumeMode::Full };
     std::string capture_device_id;
     NetworkConfig network;

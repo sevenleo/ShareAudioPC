@@ -61,7 +61,7 @@ int ConsoleUi::run(const std::vector<std::string>& args)
         return 0;
     }
     if (args[0] == "share") {
-        AudioMode mode = AudioMode::Balanced;
+        AudioMode mode = AudioMode::Fast;
         VolumeMode volume_mode = VolumeMode::Full;
         std::string capture_device_id;
         for (std::size_t i = 1; i < args.size(); i += 2) {
@@ -207,7 +207,7 @@ void ConsoleUi::print_help() const
         << "  shareaudio_cli ips\n"
         << "  shareaudio_cli help\n\n"
         << "Defaults:\n"
-        << "  share uses balanced AudioMode when --audio-mode is omitted.\n"
+        << "  share uses fast AudioMode when --audio-mode is omitted.\n"
         << "  share uses full VolumeMode when --volume-mode is omitted.\n"
         << "  system VolumeMode follows the Windows output-device master volume; other platforms use full.\n"
         << "  listen detects the stream mode from the sender.\n"
